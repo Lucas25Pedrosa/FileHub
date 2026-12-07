@@ -2,9 +2,6 @@ name: FileHub Core sync
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/core-sync.yml']
 
 permissions: {}
 
@@ -14,7 +11,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.actor == github.repository_owner)
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -100,60 +97,3 @@ jobs:
               print("::error::Injector Core credential or write verification failed.")
               sys.exit(1)
           PY
- 
-  sync:
-    needs: verify
-    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.actor == github.repository_owner)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Fetch pinned private synchronization engine
-        shell: bash
-        env:
-          CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tmp="$(mktemp -d "$RUNNER_TEMP/core-sync-auth.XXXXXXXX")"
-          trap 'rm -rf -- "$tmp"' EXIT
-          cat > "$tmp/askpass" <<'SH'
-          #!/bin/sh
-          case "$1" in
-            *Username*) printf '%s\n' 'x-access-token' ;;
-            *Password*) printf '%s\n' "$CORE_TOKEN" ;;
-            *) exit 1 ;;
-          esac
-          SH
-          chmod 700 "$tmp/askpass"
-          export GIT_ASKPASS="$tmp/askpass"
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_CONFIG_NOSYSTEM=1
-          export GIT_CONFIG_GLOBAL=/dev/null
-          pinned=353de5a09160e3b5ae75befb26b877d42c152ed4
-          dst="$RUNNER_TEMP/filehub-core-sync"
-          git init --quiet "$dst"
-          if ! git -C "$dst" -c credential.helper= fetch --quiet --depth 1 --no-tags https://github.com/Lucas25Pedrosa/FileHub-Core.git "$pinned" >"$tmp/fetch.log" 2>&1; then
-            echo "::error::Private synchronization engine fetch failed."
-            exit 1
-          fi
-          test "$(git -C "$dst" rev-parse FETCH_HEAD)" = "$pinned"
-          git -C "$dst" show FETCH_HEAD:sync_watusi_1_2.py > "$RUNNER_TEMP/sync_watusi_1_2.py"
-          test "$(git -C "$dst" hash-object "$RUNNER_TEMP/sync_watusi_1_2.py")" = 7aac0c3466754e941b9c367dc77f01b7750d64aa
-          python3 -m py_compile "$RUNNER_TEMP/sync_watusi_1_2.py" 2>/dev/null
-          rm -rf -- "$dst"
-          echo "Pinned private synchronization engine verified: OK"
-
-      - name: Validate and synchronize package
-        shell: bash
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
-          INJECTOR_CORE_TOKEN: ${{ secrets.INJECTOR_CORE_TOKEN }}
-        run: python3 "$RUNNER_TEMP/sync_watusi_1_2.py"
-
-      - name: Clean up
-        if: always()
-        shell: bash
-        run: |
-          rm -rf -- "$RUNNER_TEMP/filehub-core-sync" "$RUNNER_TEMP/sync_watusi_1_2.py" "$RUNNER_TEMP/__pycache__"
