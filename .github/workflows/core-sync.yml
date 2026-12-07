@@ -1,0 +1,99 @@
+name: FileHub Core sync
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: filehub-core-sync
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Drive access
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request, sys
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          try:
+              payload = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"],
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+                  "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"],
+                  "grant_type": "refresh_token"
+              }).encode()
+              req = urllib.request.Request("https://oauth2.googleapis.com/token",
+                  data=payload, method="POST")
+              with opener.open(req, timeout=30) as response:
+                  token = json.load(response)["access_token"]
+              q = urllib.parse.urlencode({"q": "trashed = false", "pageSize": 1,
+                                          "fields": "files(id),nextPageToken"})
+              req = urllib.request.Request("https://www.googleapis.com/drive/v3/files?" + q,
+                  headers={"Authorization": "Bearer " + token})
+              with opener.open(req, timeout=30) as response:
+                  result = json.load(response)
+              if not isinstance(result.get("files"), list):
+                  raise ValueError("Invalid result")
+              print("Google Drive OAuth and file listing: OK")
+              if not result["files"]:
+                  print("::warning::No accessible active files returned; verify exact source later.")
+          except Exception:
+              print("::error::Google Drive credential or access verification failed.")
+              sys.exit(1)
+          PY
+
+      - name: Verify Injector Core write access
+        env:
+          INJECTOR_CORE_TOKEN: ${{ secrets.INJECTOR_CORE_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          base = "https://api.github.com/repos/Lucas25Pedrosa/Bot-Injector-Core"
+          headers = {"Authorization": "Bearer " + os.environ["INJECTOR_CORE_TOKEN"],
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "Content-Type": "application/json",
+                     "User-Agent": "FileHub-Core-Sync"}
+          try:
+              with opener.open(urllib.request.Request(base, headers=headers), timeout=30) as response:
+                  repo = json.load(response)
+              if repo.get("private") is not True or repo.get("default_branch") != "main":
+                  raise ValueError("Unexpected target")
+              # This creates only a harmless unreferenced Git blob.
+              # No commit, branch, workflow or existing file is modified.
+              payload = json.dumps({"content": "FileHub credential probe v1\n",
+                                    "encoding": "utf-8"}).encode()
+              req = urllib.request.Request(base + "/git/blobs", headers=headers,
+                                           data=payload, method="POST")
+              with opener.open(req, timeout=30) as response:
+                  blob = json.load(response)
+                  if response.status != 201 or not blob.get("sha"):
+                      raise ValueError("Write not confirmed")
+              print("Private target and Git object write: OK")
+              print("No branch or existing file was modified.")
+          except Exception:
+              print("::error::Injector Core credential or write verification failed.")
+              sys.exit(1)
+          PY
