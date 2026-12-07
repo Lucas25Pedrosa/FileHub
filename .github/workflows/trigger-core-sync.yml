@@ -1,0 +1,22 @@
+name: Temporary Core sync trigger
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/trigger-core-sync.yml'
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main' && (contains(github.event.head_commit.added, '.github/workflows/trigger-core-sync.yml') || contains(github.event.head_commit.modified, '.github/workflows/trigger-core-sync.yml'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Dispatch permanent workflow in synthetic probe mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run core-sync.yml --repo Lucas25Pedrosa/FileHub --ref main -f mode=probe
