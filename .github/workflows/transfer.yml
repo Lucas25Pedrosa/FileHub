@@ -91,3 +91,66 @@ jobs:
         shell: bash
         run: |
           rm -rf -- "$RUNNER_TEMP/filehub-core" "$RUNNER_TEMP/filehub-venv" "$RUNNER_TEMP/filehub-pip.log"
+
+  notify_failure:
+    needs: transfer
+    if: ${{ always() && (needs.transfer.result == 'failure' || needs.transfer.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Notify Telegram of workflow failure
+        env:
+          FILEHUB_JOB_ID: ${{ inputs.job_id }}
+          FILEHUB_WORKER_URL: ${{ secrets.FILEHUB_WORKER_URL }}
+          FILEHUB_WORKER_TOKEN: ${{ secrets.FILEHUB_WORKER_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          TRANSFER_STATUS: ${{ needs.transfer.result }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.request
+          env = os.environ
+          run_id = env["GITHUB_RUN_ID"]
+          job_id = env["FILEHUB_JOB_ID"]
+          status = env["TRANSFER_STATUS"]
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+
+          def post(url, payload, headers=None):
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                  headers={"Content-Type":"application/json", **(headers or {})}, method="POST")
+              with opener.open(req, timeout=15) as response:
+                  return json.load(response).get("ok") is True
+
+          notified = False
+          worker = env["FILEHUB_WORKER_URL"].rstrip("/")
+          if re.fullmatch(r"[a-f0-9]{64}",job_id) and worker.startswith("https://"):
+              for attempt in range(2):
+                  try:
+                      notified = post(worker+"/jobs/"+job_id+"/failure",
+                          {"run_id":run_id,"status":status},
+                          {"Authorization":"Bearer "+env["FILEHUB_WORKER_TOKEN"]})
+                  except Exception:
+                      pass
+                  if notified:
+                      break
+                  if attempt == 0:
+                      time.sleep(5)
+          if not notified:
+              title = "⚠️ Execução cancelada no GitHub Actions" if status == "cancelled" else "❌ Falha no GitHub Actions"
+              text = title + "\n\nFileHub — confira a execução e o destino antes de repetir.\n\nhttps://github.com/" + env["GITHUB_REPOSITORY"] + "/actions/runs/" + run_id
+              try:
+                  notified = post("https://api.telegram.org/bot"+env["TELEGRAM_BOT_TOKEN"]+"/sendMessage",
+                      {"chat_id":env["TELEGRAM_OWNER_ID"],"text":text})
+              except Exception:
+                  pass
+          if not notified:
+              print("::warning::Failure notification unavailable.")
+          else:
+              print("Failure notification: OK")
+          PY
