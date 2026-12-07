@@ -42,13 +42,60 @@ function webhookAuthorized(request, env) {
   return same(request.headers.get("X-Telegram-Bot-Api-Secret-Token"), env.TELEGRAM_WEBHOOK_SECRET);
 }
 
+// Keep custom emoji IDs as strings to preserve precision.
+const CUSTOM_EMOJI = Object.freeze({
+  "🛡️": "5251203410396458957",
+  "⏳": "5386367538735104399",
+  "⌛": "5386367538735104399",
+  "✅": "5206607081334906820",
+  "✔️": "5206607081334906820",
+  "🟢": "5206607081334906820",
+  "❌": "5210952531676504517",
+  "🔴": "5210952531676504517",
+  "⚠️": "5447644880824181073",
+  "🟡": "5447644880824181073",
+  "🔐": "5197288647275071607",
+  "🌐": "5447410659077661506",
+  "☁️": "5447410659077661506",
+  "📦": "5834471698748937179",
+  "📁": "5834471698748937179",
+  "🗑️": "5445267414562389170",
+  "⏱️": "5262540380301191210",
+  "🗄️": "5053064706332297225",
+  "⚙️": "5341715473882955310",
+  "📅": "5274055917766202507"
+});
+const CUSTOM_EMOJI_RE = new RegExp(Object.keys(CUSTOM_EMOJI).sort((a,b) => b.length-a.length).join("|"), "gu");
+
+function emojiEntities(text) {
+  return Array.from(text.matchAll(CUSTOM_EMOJI_RE), match => ({
+    type: "custom_emoji",
+    offset: match.index,
+    length: match[0].length,
+    custom_emoji_id: CUSTOM_EMOJI[match[0]]
+  }));
+}
+
 async function tg(env, method, body) {
-  const res = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/" + method, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json();
+  const entities = typeof body.text === "string" && !body.parse_mode && !body.entities
+    ? emojiEntities(body.text) : [];
+  const request = async payload => {
+    const res = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    return { res, data: await res.json() };
+  };
+  let { res, data } = await request(entities.length ? { ...body, entities } : body);
+  const unchanged = () => method === "editMessageText" && res.status === 400 &&
+    /message is not modified/i.test(data.description || "");
+  if (unchanged()) return true;
+  // Retry only an explicit rejected 400 request; avoid duplicate sends on timeouts.
+  if (entities.length && res.status === 400) {
+    ({ res, data } = await request(body));
+    if (unchanged()) return true;
+  }
   if (!res.ok || !data.ok) throw new Error("telegram_" + method);
   return data.result;
 }
@@ -193,7 +240,7 @@ async function handleUpdate(env, update) {
   if (!match) return;
   const command = match[1].toLowerCase(), arg = (match[2] || "").trim();
   if (command === "start" || command === "help") {
-    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\nAcesso restrito ao proprietário.");
+    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
   } else if (command === "files") {
     const files = await recentFiles(env);
     await send(env, files.length ? "📁 Últimos IPAs\n\n" + files.map((f, i) =>
@@ -292,7 +339,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.1.0" });
+      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.1.1" });
       if (url.pathname === "/telegram" && request.method === "POST") {
         if (!webhookAuthorized(request, env)) return json({ ok: false }, 403);
         await handleUpdate(env, await request.json());
