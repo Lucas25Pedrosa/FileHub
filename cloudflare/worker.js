@@ -5,7 +5,7 @@
 const REPO = "Lucas25Pedrosa/FileHub";
 const BRANCH = "main";
 const WORKFLOW = "transfer.yml";
-const JOB_TTL = 86400;
+const JOB_TTL = 7 * 86400;
 const CONFIRM_TTL = 600;
 const RESULT_TTL = 7 * 86400;
 const FILE_TTL = 30 * 86400;
@@ -145,11 +145,12 @@ async function recordFile(env, file) {
 }
 
 async function recentFiles(env, count = 2) {
+  const cutoff = Number(await env.FILEHUB_KV.get("selection:cutoff")) || 0;
   let cursor, files = [];
   do {
     const page = await env.FILEHUB_KV.list({ prefix: "ipa:", limit: 1000, ...(cursor ? { cursor } : {}) });
     for (const key of page.keys) {
-      if (key.metadata && validMessageId(key.metadata.message_id)) files.push(key.metadata);
+      if (key.metadata && validMessageId(key.metadata.message_id) && key.metadata.message_id > cutoff) files.push(key.metadata);
     }
     files.sort((a, b) => b.message_id - a.message_id);
     files = files.slice(0, count);
@@ -181,7 +182,7 @@ async function dispatch(env, id) {
   return res.status;
 }
 
-async function startJob(env, update, msg, operation, details, confirmedId = null) {
+async function startJob(env, update, msg, operation, details, confirmedId = null, original = null) {
   const id = confirmedId || await jobId(env, update.update_id);
   const existing = await env.FILEHUB_KV.get("job:" + id, "json");
   if (existing) return;
@@ -192,7 +193,9 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
     extract: "⏳ Extração técnica solicitada.",
     compare: "⏳ Comparação técnica solicitada."
   };
-  const progress = await send(env, grouped
+  const progress = await send(env, operation === "storage" ? "⏳ Consultando armazenamento do Google Drive." : original
+    ? "⏳ Repetindo /" + operation + " com os dados originais."
+    : grouped
     ? titles[operation] + "\n" + details.files.map(f => f.name).join("\n")
     : operation === "ipa"
       ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
@@ -200,11 +203,17 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
     confirmedId ? { reply_markup: { remove_keyboard: true } } : {});
   const job = {
     operation, chat_id: owner(env), progress_id: progress.message_id, created_at: Date.now(),
-    ...(grouped ? { message_ids: details.files.map(f => f.message_id) } :
+    ...(original ? { ...original, collection_id: original.collection_id || details.original_id } : operation === "storage" ? {} : grouped ? { message_ids: details.files.map(f => f.message_id) } :
       { message_id: details.message_id, ...(operation === "link" ? { url: details.url } :
         { name: details.name, size: details.size }) })
   };
-  await env.FILEHUB_KV.put("job:" + id, JSON.stringify(job), { expirationTtl: JOB_TTL });
+  // Retry must retain only source inputs, never the original status message or timestamp.
+  job.operation = operation;
+  job.chat_id = owner(env);
+  job.progress_id = progress.message_id;
+  job.created_at = Date.now();
+  await env.FILEHUB_KV.put("job:" + id, JSON.stringify(job), { expirationTtl: JOB_TTL,
+    metadata: {created_at: job.created_at, operation} });
   // Never put URLs, Telegram IDs or file names into public Actions inputs.
   let status;
   try { status = await dispatch(env, id); }
@@ -215,7 +224,7 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
       ? "⚠️ Não foi possível confirmar o início da operação. Confira o Actions antes de repetir."
       : "❌ GitHub recusou a operação (HTTP " + status + "). Verifique o token e as permissões.";
     if (!uncertain) {
-      await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: false, error: "dispatch" }),
+      await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: false, error: "dispatch", finished_at: Date.now() }),
         { expirationTtl: RESULT_TTL });
     }
     await notify(env, progress.message_id, text);
@@ -256,7 +265,8 @@ async function confirmation(env, update, msg, command, arg) {
   }
   const key = "pending:" + code;
   const pending = await env.FILEHUB_KV.get(key, "json");
-  if (!pending || pending.expires < Date.now() || !["multiple","compare"].includes(pending.operation)) {
+  const cutoff = Number(await env.FILEHUB_KV.get("selection:cutoff")) || 0;
+  if (!pending || pending.expires < Date.now() || !["multiple","compare"].includes(pending.operation) || pending.files.some(f => f.message_id <= cutoff)) {
     await send(env, "⚠️ Confirmação expirada ou já utilizada.", remove);
     return;
   }
@@ -285,6 +295,70 @@ async function confirmation(env, update, msg, command, arg) {
   // Confirm the original frozen selection; do not look up newer files.
   await startJob(env, update, msg, pending.operation, {files:pending.files}, pending.id);
   await env.FILEHUB_KV.delete(key);
+}
+
+async function recentJobs(env, count = 10) {
+  let cursor, rows = [];
+  do {
+    const page = await env.FILEHUB_KV.list({prefix:"job:",limit:1000,...(cursor?{cursor}:{})});
+    for (const key of page.keys) {
+      // Legacy jobs have no metadata; fetch these during the migration period.
+      const meta = key.metadata || await env.FILEHUB_KV.get(key.name,"json");
+      if (meta && Number.isFinite(meta.created_at)) {
+        rows.push({id:key.name.slice(4),created_at:meta.created_at,operation:meta.operation});
+      }
+    }
+    rows.sort((a,b)=>b.created_at-a.created_at);
+    rows=rows.slice(0,count);
+    cursor=page.list_complete?undefined:page.cursor;
+  } while(cursor);
+  return rows;
+}
+
+async function jobState(env, row) {
+  const result = await env.FILEHUB_KV.get("result:"+row.id,"json");
+  if (result) return {state:result.ok?"success":"failed",result};
+  const started = await env.FILEHUB_KV.get("started:"+row.id,"json");
+  // Missing callbacks are not proof of failure. Never auto-retry ambiguous jobs.
+  const stale = Date.now()-row.created_at > 2*3600*1000;
+  return {state:stale?"unknown":started?"running":"queued",started};
+}
+
+async function showStatus(env) {
+  const jobs=await recentJobs(env);
+  if (!jobs.length) { await send(env,"📦 Nenhuma operação recente."); return; }
+  const labels={success:"✅ Concluída",failed:"❌ Falhou",running:"⏳ Iniciada pelo runner",
+    queued:"⏳ Solicitada",unknown:"⚠️ Sem retorno final"};
+  const lines=[];
+  for(const row of jobs){
+    const info=await jobState(env,row);
+    const date=new Intl.DateTimeFormat("pt-BR",{dateStyle:"short",timeStyle:"short",timeZone:"America/Fortaleza"}).format(new Date(row.created_at));
+    lines.push(labels[info.state]+" — /"+row.operation+"\n📅 "+date+
+      (info.result?.destination?"\n📁 "+info.result.destination:"")+
+      (info.state==="failed"?"\nCódigo: "+row.id.slice(0,16):""));
+  }
+  await send(env,"📦 Últimas operações\n\n"+lines.join("\n\n").slice(0,3800)+"\n\n/status não cancela operações. /retry repete falhas confirmadas.");
+}
+
+async function retryJob(env,update,msg,arg){
+  const rows=await recentJobs(env,30);
+  if(arg && !/^[a-f0-9]{16}$/.test(arg)){await send(env,"Use /retry ou /retry seguido do código mostrado em /status.");return;}
+  for(const row of rows){
+    if(arg && !row.id.startsWith(arg))continue;
+    const info=await jobState(env,row);
+    if(info.state!=="failed"){if(arg)break;continue;}
+    // If this source already has a newer retry, do not dispatch it again automatically.
+    const retried=await env.FILEHUB_KV.get("retried:"+row.id);
+    if(retried){if(arg)break;continue;}
+    const original=await env.FILEHUB_KV.get("job:"+row.id,"json");
+    if(!original || original.chat_id!==owner(env))continue;
+    const id=await jobId(env,update.update_id);
+    await env.FILEHUB_KV.put("retried:"+row.id,id,{expirationTtl:JOB_TTL});
+    // The user explicitly requests the same previously confirmed inputs.
+    await startJob(env,update,msg,original.operation,{original_id:row.id},id,original);
+    return;
+  }
+  await send(env,"⚠️ Nenhuma falha confirmada disponível para repetir. Consulte /status.");
 }
 
 async function handleUpdate(env, update) {
@@ -317,17 +391,31 @@ async function handleUpdate(env, update) {
   if (!match) return;
   const command = match[1].toLowerCase(), arg = (match[2] || "").trim();
   if (command === "start" || command === "help") {
-    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/multiple — enviar dois IPAs juntos ao Drive\n/inspect — gerar relatório técnico\n/extract — extrair componentes\n/compare — comparar dois IPAs\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
+    try { await syncCommands(env); } catch (_) {} // refresh menu for owner without re-registering webhook
+    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/multiple — enviar dois IPAs juntos ao Drive\n/inspect — gerar relatório técnico\n/extract — extrair componentes\n/compare — comparar dois IPAs\n/files — mostrar os dois últimos IPAs\n/status — consultar operações\n/retry — repetir última falha\n/clear — limpar seleção\n/storage — consultar espaço do Drive\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
   } else if (command === "files") {
     const files = await recentFiles(env);
     await send(env, files.length ? "📁 Últimos IPAs\n\n" + files.map((f, i) =>
       (i + 1) + ". " + f.name + "\n" + sizeText(f.size)).join("\n\n") : "Nenhum IPA registrado.");
+  } else if (command === "status") {
+    await showStatus(env);
+  } else if (command === "retry") {
+    await retryJob(env,update,msg,arg);
+  } else if (command === "clear") {
+    if(arg){await send(env,"Use /clear sem argumentos.");return;}
+    // A selection cutoff does not delete Telegram messages, Drive files, or job history.
+    const old=Number(await env.FILEHUB_KV.get("selection:cutoff"))||0;
+    await env.FILEHUB_KV.put("selection:cutoff",String(Math.max(old,msg.message_id)));
+    await send(env,"✅ Seleção limpa. Encaminhe novos IPAs.\nNenhum arquivo foi apagado; operações em andamento continuam.",{reply_markup:{remove_keyboard:true}});
+  } else if (command === "storage") {
+    if(arg){await send(env,"Use /storage sem argumentos.");return;}
+    await startJob(env,update,msg,"storage",{});
   } else if (command === "ipa") {
     if (arg) { await send(env, "Use /ipa sem argumentos."); return; }
     let file;
     const reply = msg.reply_to_message;
     if (reply?.document && validMessageId(reply.message_id)) {
-      file = await env.FILEHUB_KV.get(fileKey(reply.message_id), "json");
+      file = reply.message_id > (Number(await env.FILEHUB_KV.get("selection:cutoff"))||0) ? await env.FILEHUB_KV.get(fileKey(reply.message_id), "json") : null;
       if (!file) { await send(env, "Esse IPA ainda não está registrado. Encaminhe-o novamente."); return; }
     } else {
       [file] = await recentFiles(env, 1);
@@ -356,7 +444,7 @@ async function handleUpdate(env, update) {
     if (arg) { await send(env, "Use /" + command + " sem argumentos."); return; }
     let file;
     if (msg.reply_to_message?.document && validMessageId(msg.reply_to_message.message_id)) {
-      file = await env.FILEHUB_KV.get(fileKey(msg.reply_to_message.message_id), "json");
+      file = msg.reply_to_message.message_id > (Number(await env.FILEHUB_KV.get("selection:cutoff"))||0) ? await env.FILEHUB_KV.get(fileKey(msg.reply_to_message.message_id), "json") : null;
     } else {
       [file] = await recentFiles(env, 1);
     }
@@ -373,10 +461,23 @@ async function complete(env, id, request) {
   if (await env.FILEHUB_KV.get("result:" + id)) return json({ ok: true, duplicate: true });
   const body = await request.json();
   if (typeof body?.ok !== "boolean") return json({ ok: false, error: "invalid_result" }, 400);
-  let text;
+  let text, destination;
   if (body.ok) {
     const result = body.result;
-    if (["multiple","inspect","extract","compare"].includes(job.operation)) {
+    if (job.operation === "storage") {
+      if (!result || !Number.isSafeInteger(result.usage) || result.usage < 0 ||
+          ["limit","usageInDrive","usageInDriveTrash"].some(k=>result[k]!==undefined &&
+            (!Number.isSafeInteger(result[k]) || result[k]<0))) return json({ok:false,error:"invalid_quota"},400);
+      const gb=n=>(n/1e9).toFixed(2)+" GB";
+      text="📦 Armazenamento do Google\n\nUso total: "+gb(result.usage);
+      if(result.limit!==undefined && result.limit>0){
+        const pct=Math.min(100,Math.round(result.usage/result.limit*100));
+        text+="\nLimite: "+gb(result.limit)+"\nDisponível: "+gb(Math.max(0,result.limit-result.usage))+
+          "\n\n"+"█".repeat(Math.floor(pct/10))+"░".repeat(10-Math.floor(pct/10))+" "+pct+"%";
+      }else text+="\nLimite não informado pelo Google.";
+      if(result.usageInDrive!==undefined)text+="\nDrive: "+gb(result.usageInDrive);
+      if(result.usageInDriveTrash!==undefined)text+="\nLixeira do Drive: "+gb(result.usageInDriveTrash);
+    } else if (["multiple","inspect","extract","compare"].includes(job.operation)) {
       if (!result || typeof result.folder_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.folder_id) ||
           typeof result.folder_path !== "string" || !result.folder_path.startsWith("/" + job.operation + "/") ||
           !result.folder_path.endsWith("/") || /[\x00-\x1f\x7f]/.test(result.folder_path) ||
@@ -393,6 +494,7 @@ async function complete(env, id, request) {
       const titles = {multiple:"✅ Dois IPAs disponíveis no Google Drive",
         inspect:"✅ Relatório técnico concluído",extract:"✅ Extração concluída",
         compare:"✅ Comparação técnica concluída"};
+      destination = result.folder_path;
       text = titles[job.operation] + "\n\n📁 Caminho: " + result.folder_path +
         "\n\n" + result.files.map(f => "📦 " + f.name + " — " + sizeText(f.size)).join("\n") +
         "\n\nhttps://drive.google.com/drive/folders/" + result.folder_id;
@@ -417,6 +519,7 @@ async function complete(env, id, request) {
       if (typeof result.drive_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.drive_id)) {
         return json({ ok: false, error: "invalid_drive_id" }, 400);
       }
+      destination = "/ipa/" + result.name;
       text = (result.duplicate ? "✅ IPA já existente no Drive" : "✅ Upload concluído") +
         "\n" + result.name + "\n" + sizeText(result.size) + "\n📁 Caminho: /ipa/" + result.name +
         "\nhttps://drive.google.com/file/d/" + result.drive_id + "/view";
@@ -427,7 +530,7 @@ async function complete(env, id, request) {
       ? body.error : "TransferError";
     text = "❌ Operação não concluída (" + error + ").\nVerifique a execução no GitHub Actions.";
   }
-  await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: body.ok, finished_at: Date.now() }),
+  await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: body.ok, finished_at: Date.now(), ...(destination?{destination}:{}) }),
     { expirationTtl: RESULT_TTL });
   try { await notify(env, job.progress_id, text); } catch (_) {}
   return json({ ok: true });
@@ -439,16 +542,7 @@ async function setup(env, url) {
       !/^[A-Za-z0-9_-]{16,256}$/.test(env.TELEGRAM_WEBHOOK_SECRET || "")) {
     return json({ ok: false, error: "missing_configuration" }, 400);
   }
-  await tg(env, "setMyCommands", { commands: [
-    { command: "ipa", description: "Enviar IPA ao Google Drive" },
-    { command: "link", description: "Importar IPA de um link" },
-    { command: "multiple", description: "Enviar dois IPAs juntos ao Drive" },
-    { command: "inspect", description: "Gerar relatório técnico" },
-    { command: "extract", description: "Extrair componentes técnicos" },
-    { command: "compare", description: "Comparar dois IPAs" },
-    { command: "files", description: "Mostrar últimos IPAs" },
-    { command: "help", description: "Ajuda do FileHub" }
-  ]});
+  await syncCommands(env);
   await tg(env, "setWebhook", {
     url: url.origin + "/telegram", secret_token: env.TELEGRAM_WEBHOOK_SECRET,
     allowed_updates: ["message"], max_connections: 1, drop_pending_updates: false
@@ -458,11 +552,28 @@ async function setup(env, url) {
     info.url === url.origin + "/telegram" ? 200 : 502);
 }
 
+async function syncCommands(env) {
+  await tg(env, "setMyCommands", { scope: {type:"chat",chat_id:owner(env)}, commands: [
+    { command: "ipa", description: "Enviar IPA ao Google Drive" },
+    { command: "link", description: "Importar IPA de um link" },
+    { command: "multiple", description: "Enviar dois IPAs juntos ao Drive" },
+    { command: "inspect", description: "Gerar relatório técnico" },
+    { command: "extract", description: "Extrair componentes técnicos" },
+    { command: "compare", description: "Comparar dois IPAs" },
+    { command: "files", description: "Mostrar últimos IPAs" },
+    { command: "status", description: "Consultar últimas operações" },
+    { command: "retry", description: "Repetir falha confirmada" },
+    { command: "clear", description: "Limpar seleção de IPAs" },
+    { command: "storage", description: "Consultar armazenamento" },
+    { command: "help", description: "Ajuda do FileHub" }
+  ]});
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.2.0" });
+      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "1.0.0" });
       if (url.pathname === "/telegram" && request.method === "POST") {
         if (!webhookAuthorized(request, env)) return json({ ok: false }, 403);
         await handleUpdate(env, await request.json());
@@ -472,11 +583,18 @@ export default {
         if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
         return setup(env, url);
       }
-      const match = url.pathname.match(/^\/jobs\/([a-f0-9]{64})(\/result)?$/);
+      const match = url.pathname.match(/^\/jobs\/([a-f0-9]{64})(\/(?:result|started))?$/);
       if (!match) return json({ ok: false }, 404);
       if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
       const id = match[1];
-      if (match[2] && request.method === "POST") return await complete(env, id, request);
+      if (match[2] === "/started" && request.method === "POST") {
+        if (!await env.FILEHUB_KV.get("job:"+id)) return json({ok:false},404);
+        const b=await request.json();
+        if (!/^[0-9]{1,25}$/.test(b.run_id||"")) return json({ok:false},400);
+        await env.FILEHUB_KV.put("started:"+id,JSON.stringify({run_id:b.run_id,at:Date.now()}),{expirationTtl:JOB_TTL});
+        return json({ok:true});
+      }
+      if (match[2] === "/result" && request.method === "POST") return await complete(env, id, request);
       if (!match[2] && request.method === "GET") {
         if (await env.FILEHUB_KV.get("result:" + id)) return json({ ok: false, error: "already_finished" }, 409);
         const job = await env.FILEHUB_KV.get("job:" + id, "json");
