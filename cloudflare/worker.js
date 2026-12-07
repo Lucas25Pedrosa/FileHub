@@ -193,14 +193,15 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
     extract: "⏳ Extração técnica solicitada.",
     compare: "⏳ Comparação técnica solicitada."
   };
+  // Telegram progress messages must remain editable; remove the reply keyboard separately.
+  if (confirmedId) await send(env, "✅ Operação confirmada.", { reply_markup: { remove_keyboard: true } });
   const progress = await send(env, operation === "storage" ? "⏳ Consultando armazenamento do Google Drive." : original
     ? "⏳ Repetindo /" + operation + " com os dados originais."
     : grouped
     ? titles[operation] + "\n" + details.files.map(f => f.name).join("\n")
     : operation === "ipa"
       ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
-      : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.",
-    confirmedId ? { reply_markup: { remove_keyboard: true } } : {});
+      : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.");
   const job = {
     operation, chat_id: owner(env), progress_id: progress.message_id, created_at: Date.now(),
     ...(original ? { ...original, collection_id: original.collection_id || details.original_id } : operation === "storage" ? {} : grouped ? { message_ids: details.files.map(f => f.message_id) } :
