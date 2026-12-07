@@ -1,0 +1,117 @@
+name: Google Drive upload test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: filehub-drive-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Authenticate, upload and verify
+        shell: bash
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          API = "https://www.googleapis.com/drive/v3"
+          UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+
+          def request(url, method="GET", body=None, headers=None, stage="request"):
+              req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=40) as response:
+                      return response.read()
+              except urllib.error.HTTPError as exc:
+                  # Public repository: never print response bodies or credentials.
+                  print(f"::error::{stage} failed (HTTP {exc.code}).")
+                  sys.exit(1)
+              except (urllib.error.URLError, TimeoutError):
+                  print(f"::error::{stage} failed (network or timeout).")
+                  sys.exit(1)
+
+          keys = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN")
+          if not all(os.environ.get(key) for key in keys):
+              sys.exit("Missing required Google Drive secrets.")
+
+          form = urllib.parse.urlencode({
+              "client_id": os.environ[keys[0]],
+              "client_secret": os.environ[keys[1]],
+              "refresh_token": os.environ[keys[2]],
+              "grant_type": "refresh_token",
+          }).encode()
+          token = json.loads(request("https://oauth2.googleapis.com/token", "POST", form,
+              {"Content-Type": "application/x-www-form-urlencoded"}, "OAuth refresh"))["access_token"]
+          print("::add-mask::" + token, flush=True)
+          auth = {"Authorization": "Bearer " + token}
+          print("OAuth refresh: OK")
+
+          def drive_json(url, method="GET", data=None, stage="Drive API"):
+              headers = dict(auth)
+              body = None
+              if data is not None:
+                  body = json.dumps(data).encode()
+                  headers["Content-Type"] = "application/json"
+              return json.loads(request(url, method, body, headers, stage))
+
+          query = urllib.parse.urlencode({
+              "q": "'root' in parents and name = 'txt' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+              "fields": "nextPageToken,files(id)",
+              "pageSize": "100",
+          })
+          listing = drive_json(API + "/files?" + query, stage="Folder lookup")
+          folders = listing.get("files", [])
+          if len(folders) > 1 or listing.get("nextPageToken"):
+              sys.exit("Multiple accessible txt folders; refusing to choose automatically.")
+          if folders:
+              folder_id = folders[0]["id"]
+          else:
+              folder_id = drive_json(API + "/files?fields=id", "POST", {
+                  "name": "txt", "mimeType": "application/vnd.google-apps.folder",
+                  "parents": ["root"]
+              }, "Folder creation")["id"]
+          print("Destination folder txt: OK")
+
+          run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          name = f"filehub-test-{run}-{attempt}.txt"
+          payload = f"FileHub Google Drive upload test\nRun: {run}\nAttempt: {attempt}\n".encode()
+          meta = json.dumps({"name": name, "parents": [folder_id], "mimeType": "text/plain"}).encode()
+          boundary = "filehub-" + uuid.uuid4().hex
+          sep = ("--" + boundary + "\r\n").encode()
+          body = (sep + b"Content-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n"
+              + sep + b"Content-Type: text/plain\r\n\r\n" + payload + b"\r\n"
+              + ("--" + boundary + "--\r\n").encode())
+          headers = dict(auth)
+          headers["Content-Type"] = "multipart/related; boundary=" + boundary
+          uploaded = json.loads(request(UPLOAD + "?uploadType=multipart&fields=id,size", "POST", body, headers, "File upload"))
+          file_id = urllib.parse.quote(uploaded["id"], safe="")
+          recovered = request(API + "/files/" + file_id + "?alt=media", headers=auth, stage="Readback")
+          if recovered != payload or int(uploaded["size"]) != len(payload):
+              sys.exit("Readback integrity check failed.")
+          print("Upload: OK")
+          print("Readback integrity: OK")
+          print("File: " + name)
+          print("SHA-256: " + hashlib.sha256(payload).hexdigest())
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Google Drive test: passed\n\n")
+              summary.write(f"- OAuth refresh: OK\n- Folder: /txt/\n- File: `{name}`\n- Upload and byte-for-byte readback: OK\n")
+          PY
