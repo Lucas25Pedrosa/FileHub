@@ -232,7 +232,7 @@ function selectionText(operation, files) {
 function confirmationKeyboard(code) {
   // A reply keyboard sends normal message updates, so the existing webhook stays compatible.
   return { keyboard: [[{text: "/confirm " + code}], [{text: "/invert " + code}, {text: "/cancel " + code}]],
-    resize_keyboard: true, one_time_keyboard: true, selective: true };
+    resize_keyboard: true, one_time_keyboard: true };
 }
 
 async function requestSelection(env, update, operation, files) {
