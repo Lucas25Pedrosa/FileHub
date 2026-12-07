@@ -57,6 +57,109 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Verify read-only Drive package download
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_READONLY_REFRESH_TOKEN: ${{ secrets.GOOGLE_READONLY_REFRESH_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, sys, urllib.parse, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          stage = "OAuth"
+          try:
+              data = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"],
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+                  "refresh_token": os.environ["GOOGLE_READONLY_REFRESH_TOKEN"],
+                  "grant_type": "refresh_token",
+              }).encode()
+              req = urllib.request.Request("https://oauth2.googleapis.com/token",
+                                           data=data, method="POST")
+              with opener.open(req, timeout=30) as response:
+                  auth = json.load(response)
+              token = auth["access_token"]
+              scopes = set(auth.get("scope", "").split())
+              if scopes and ("https://www.googleapis.com/auth/drive.readonly" not in scopes
+                             or "https://www.googleapis.com/auth/drive" in scopes
+                             or "https://www.googleapis.com/auth/drive.file" in scopes):
+                  raise ValueError("Unexpected Drive scope")
+              if not scopes:
+                  print("::warning::OAuth response did not report granted scopes.")
+              print("Dedicated read-only OAuth token: authentication OK")
+
+              base = "https://www.googleapis.com/drive/v3/files"
+              headers = {"Authorization": "Bearer " + token}
+              def get(url):
+                  return opener.open(urllib.request.Request(url, headers=headers), timeout=60)
+
+              def listing(query):
+                  files = []
+                  page = None
+                  for _ in range(20):
+                      params = {"q": query + " and trashed = false",
+                                "fields": "nextPageToken,files(id,name,mimeType,size,md5Checksum)",
+                                "pageSize": 100}
+                      if page:
+                          params["pageToken"] = page
+                      with get(base + "?" + urllib.parse.urlencode(params)) as response:
+                          result = json.load(response)
+                      files.extend(result["files"])
+                      page = result.get("nextPageToken")
+                      if not page:
+                          return files
+                  raise ValueError("Listing limit reached")
+
+              stage = "private staging folder"
+              folder_type = "application/vnd.google-apps.folder"
+              roots = listing("'root' in parents and name = 'core-sync' and mimeType = '" + folder_type + "'")
+              if len(roots) != 1:
+                  raise ValueError("Expected one staging folder")
+              children = listing("'" + roots[0]["id"] + "' in parents and mimeType = '" + folder_type + "'")
+              stage = "package discovery"
+              pair = None
+              for folder in children:
+                  files = listing("'" + folder["id"] + "' in parents and (name = 'manifest.json' or name = 'package.zip')")
+                  manifest = [f for f in files if f["name"] == "manifest.json"]
+                  package = [f for f in files if f["name"] == "package.zip"]
+                  if len(manifest) == len(package) == 1:
+                      pair = [manifest[0], package[0]]
+                      break
+              if not pair:
+                  raise ValueError("No complete staging package")
+              print("Private staging folder and complete package: accessible")
+
+              for item in pair:
+                  stage = "manifest download" if item["name"] == "manifest.json" else "package download"
+                  expected = int(item["size"])
+                  if not 0 < expected <= 500 * 1024 * 1024:
+                      raise ValueError("Invalid download size")
+                  digest = hashlib.md5()
+                  count = 0
+                  with get(base + "/" + urllib.parse.quote(item["id"], safe="") + "?alt=media") as response:
+                      while True:
+                          block = response.read(1024 * 1024)
+                          if not block:
+                              break
+                          count += len(block)
+                          if count > expected:
+                              raise ValueError("Size exceeded")
+                          digest.update(block)
+                  if count != expected or (item.get("md5Checksum") and digest.hexdigest() != item["md5Checksum"]):
+                      raise ValueError("Download integrity mismatch")
+                  print(stage + ": OK (size and available Drive checksum verified)")
+              print("Read-only download test completed; no private contents retained or published.")
+          except Exception:
+              print("::error::Read-only Drive verification failed at " + stage + ".")
+              sys.exit(1)
+          PY
+
       - name: Verify Injector Core write access
         env:
           INJECTOR_CORE_TOKEN: ${{ secrets.INJECTOR_CORE_TOKEN }}
