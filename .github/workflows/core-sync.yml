@@ -129,7 +129,7 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
           export GIT_CONFIG_NOSYSTEM=1
           export GIT_CONFIG_GLOBAL=/dev/null
-          pinned=91abe4acce15a174a04b3b614ab2b148e307f320
+          pinned=353de5a09160e3b5ae75befb26b877d42c152ed4
           dst="$RUNNER_TEMP/filehub-core-sync"
           git init --quiet "$dst"
           if ! git -C "$dst" -c credential.helper= fetch --quiet --depth 1 --no-tags https://github.com/Lucas25Pedrosa/FileHub-Core.git "$pinned" >"$tmp/fetch.log" 2>&1; then
@@ -138,7 +138,7 @@ jobs:
           fi
           test "$(git -C "$dst" rev-parse FETCH_HEAD)" = "$pinned"
           git -C "$dst" show FETCH_HEAD:sync_watusi_1_2.py > "$RUNNER_TEMP/sync_watusi_1_2.py"
-          test "$(git -C "$dst" hash-object "$RUNNER_TEMP/sync_watusi_1_2.py")" = 67cdc40d90ff23345b5c1f8ca2c8e9ba7d284652
+          test "$(git -C "$dst" hash-object "$RUNNER_TEMP/sync_watusi_1_2.py")" = 7aac0c3466754e941b9c367dc77f01b7750d64aa
           python3 -m py_compile "$RUNNER_TEMP/sync_watusi_1_2.py" 2>/dev/null
           rm -rf -- "$dst"
           echo "Pinned private synchronization engine verified: OK"
