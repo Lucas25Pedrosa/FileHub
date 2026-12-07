@@ -1,0 +1,93 @@
+name: FileHub transfer
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Opaque Worker job ID; self-test for local checks"
+        required: true
+        default: self-test
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: filehub-transfer
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Fetch private Core
+        shell: bash
+        env:
+          CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/filehub-auth.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat > "$tmp/askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "$CORE_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$tmp/askpass"
+          export GIT_ASKPASS="$tmp/askpass"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          if ! git -c credential.helper= clone --quiet --depth 1 --single-branch --branch main --no-tags --no-recurse-submodules https://github.com/Lucas25Pedrosa/FileHub-Core.git "$RUNNER_TEMP/filehub-core" >"$tmp/clone.log" 2>&1; then
+            echo "::error::Private Core checkout failed."
+            exit 1
+          fi
+          rm -rf -- "$RUNNER_TEMP/filehub-core/.git"
+          echo "Core checkout: OK"
+
+      - name: Validate transfer engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/filehub-core/filehub.py" --self-test
+
+      - name: Install runtime dependencies
+        if: inputs.job_id != 'self-test'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/filehub-venv"
+          if ! "$RUNNER_TEMP/filehub-venv/bin/python" -m pip --disable-pip-version-check install -r "$RUNNER_TEMP/filehub-core/requirements.txt" >"$RUNNER_TEMP/filehub-pip.log" 2>&1; then
+            echo "::error::Dependency installation failed."
+            exit 1
+          fi
+          echo "Dependencies: OK"
+
+      - name: Run transfer
+        if: inputs.job_id != 'self-test'
+        shell: bash
+        env:
+          FILEHUB_JOB_ID: ${{ inputs.job_id }}
+          FILEHUB_WORKER_URL: ${{ secrets.FILEHUB_WORKER_URL }}
+          FILEHUB_WORKER_TOKEN: ${{ secrets.FILEHUB_WORKER_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/filehub-venv/bin/python" "$RUNNER_TEMP/filehub-core/filehub.py" "$FILEHUB_JOB_ID"
+
+      - name: Clean up
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP/filehub-core" "$RUNNER_TEMP/filehub-venv" "$RUNNER_TEMP/filehub-pip.log"
