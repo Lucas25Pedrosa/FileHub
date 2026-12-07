@@ -319,6 +319,8 @@ async function recentJobs(env, count = 10) {
 async function jobState(env, row) {
   const result = await env.FILEHUB_KV.get("result:"+row.id,"json");
   if (result) return {state:result.ok?"success":"failed",result};
+  const failed = await env.FILEHUB_KV.get("actions-failure:"+row.id,"json");
+  if (failed) return {state:"actions_failed", failed};
   const started = await env.FILEHUB_KV.get("started:"+row.id,"json");
   // Missing callbacks are not proof of failure. Never auto-retry ambiguous jobs.
   const stale = Date.now()-row.created_at > 2*3600*1000;
@@ -329,14 +331,15 @@ async function showStatus(env) {
   const jobs=await recentJobs(env);
   if (!jobs.length) { await send(env,"📦 Nenhuma operação recente."); return; }
   const labels={success:"✅ Concluída",failed:"❌ Falhou",running:"⏳ Iniciada pelo runner",
-    queued:"⏳ Solicitada",unknown:"⚠️ Sem retorno final"};
+    queued:"⏳ Solicitada",unknown:"⚠️ Sem retorno final",actions_failed:"❌ Actions falhou — transferência não confirmada"};
   const lines=[];
   for(const row of jobs){
     const info=await jobState(env,row);
     const date=new Intl.DateTimeFormat("pt-BR",{dateStyle:"short",timeStyle:"short",timeZone:"America/Fortaleza"}).format(new Date(row.created_at));
     lines.push(labels[info.state]+" — /"+row.operation+"\n📅 "+date+
       (info.result?.destination?"\n📁 "+info.result.destination:"")+
-      (info.state==="failed"?"\nCódigo: "+row.id.slice(0,16):""));
+      (info.state==="failed"?"\nCódigo: "+row.id.slice(0,16):"")+
+      (info.failed?.run_id?"\nhttps://github.com/"+REPO+"/actions/runs/"+info.failed.run_id:""));
   }
   await send(env,"📦 Últimas operações\n\n"+lines.join("\n\n").slice(0,3800)+"\n\n/status não cancela operações. /retry repete falhas confirmadas.");
 }
@@ -533,8 +536,36 @@ async function complete(env, id, request) {
   }
   await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: body.ok, finished_at: Date.now(), ...(destination?{destination}:{}) }),
     { expirationTtl: RESULT_TTL });
-  try { await notify(env, job.progress_id, text); } catch (_) {}
+  try {
+    await notify(env, job.progress_id, text);
+    await env.FILEHUB_KV.put("notified:"+id,"1",{expirationTtl:RESULT_TTL});
+  } catch (_) {}
   return json({ ok: true });
+}
+
+async function actionsFailure(env,id,request) {
+  const body=await request.json();
+  if(typeof body.run_id!=="string" || !/^[0-9]{1,25}$/.test(body.run_id) ||
+      !["failure","cancelled"].includes(body.status)) return json({ok:false},400);
+  const job=await env.FILEHUB_KV.get("job:"+id,"json");
+  if(!job || job.chat_id!==owner(env)) return json({ok:false},404);
+  const previous=await env.FILEHUB_KV.get("actions-failure:"+id,"json");
+  if(previous?.run_id===body.run_id && previous.notified) return json({ok:true,duplicate:true});
+  const result=await env.FILEHUB_KV.get("result:"+id,"json");
+  const link="https://github.com/"+REPO+"/actions/runs/"+body.run_id;
+  const title=body.status==="cancelled"?"⚠️ Execução cancelada no GitHub Actions":"❌ Falha no GitHub Actions";
+  const text=title+"\n\nComando: /"+job.operation+
+    (result?.ok?"\n⚠️ A transferência já foi concluída; houve uma falha posterior no workflow.":
+      result?"\nA operação retornou erro. Use /status para verificar ou /retry para repetir uma falha confirmada.":
+        "\n⚠️ Não foi possível confirmar o resultado da transferência. Confira o Drive ou Telegram antes de repetir.")+
+    "\n\n"+link;
+  await env.FILEHUB_KV.put("actions-failure:"+id,JSON.stringify({run_id:body.run_id,status:body.status}),
+    {expirationTtl:RESULT_TTL});
+  if(result?.ok) await send(env,text);
+  else await notify(env,job.progress_id,text);
+  await env.FILEHUB_KV.put("actions-failure:"+id,JSON.stringify({run_id:body.run_id,status:body.status,notified:true}),
+    {expirationTtl:RESULT_TTL});
+  return json({ok:true});
 }
 
 async function setup(env, url) {
@@ -584,10 +615,11 @@ export default {
         if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
         return setup(env, url);
       }
-      const match = url.pathname.match(/^\/jobs\/([a-f0-9]{64})(\/(?:result|started))?$/);
+      const match = url.pathname.match(/^\/jobs\/([a-f0-9]{64})(\/(?:result|started|failure))?$/);
       if (!match) return json({ ok: false }, 404);
       if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
       const id = match[1];
+      if (match[2] === "/failure" && request.method === "POST") return await actionsFailure(env,id,request);
       if (match[2] === "/started" && request.method === "POST") {
         if (!await env.FILEHUB_KV.get("job:"+id)) return json({ok:false},404);
         const b=await request.json();
