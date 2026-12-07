@@ -6,6 +6,7 @@ const REPO = "Lucas25Pedrosa/FileHub";
 const BRANCH = "main";
 const WORKFLOW = "transfer.yml";
 const JOB_TTL = 86400;
+const CONFIRM_TTL = 600;
 const RESULT_TTL = 7 * 86400;
 const FILE_TTL = 30 * 86400;
 const MAX_BYTES = 1900 * 1024 * 1024;
@@ -180,17 +181,28 @@ async function dispatch(env, id) {
   return res.status;
 }
 
-async function startJob(env, update, msg, operation, details) {
-  const id = await jobId(env, update.update_id);
+async function startJob(env, update, msg, operation, details, confirmedId = null) {
+  const id = confirmedId || await jobId(env, update.update_id);
   const existing = await env.FILEHUB_KV.get("job:" + id, "json");
   if (existing) return;
-  const progress = await send(env, operation === "ipa"
-    ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
-    : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.");
+  const grouped = ["multiple", "inspect", "extract", "compare"].includes(operation);
+  const titles = {
+    multiple: "⏳ Envio de dois IPAs ao Google Drive solicitado.",
+    inspect: "⏳ Análise técnica solicitada.",
+    extract: "⏳ Extração técnica solicitada.",
+    compare: "⏳ Comparação técnica solicitada."
+  };
+  const progress = await send(env, grouped
+    ? titles[operation] + "\n" + details.files.map(f => f.name).join("\n")
+    : operation === "ipa"
+      ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
+      : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.",
+    confirmedId ? { reply_markup: { remove_keyboard: true } } : {});
   const job = {
-    operation, chat_id: owner(env), message_id: details.message_id,
-    progress_id: progress.message_id, created_at: Date.now(),
-    ...(operation === "link" ? { url: details.url } : { name: details.name, size: details.size })
+    operation, chat_id: owner(env), progress_id: progress.message_id, created_at: Date.now(),
+    ...(grouped ? { message_ids: details.files.map(f => f.message_id) } :
+      { message_id: details.message_id, ...(operation === "link" ? { url: details.url } :
+        { name: details.name, size: details.size }) })
   };
   await env.FILEHUB_KV.put("job:" + id, JSON.stringify(job), { expirationTtl: JOB_TTL });
   // Never put URLs, Telegram IDs or file names into public Actions inputs.
@@ -208,6 +220,71 @@ async function startJob(env, update, msg, operation, details) {
     }
     await notify(env, progress.message_id, text);
   }
+}
+
+function selectionText(operation, files) {
+  return "📦 " + (operation === "multiple" ? "Enviar os dois IPAs ao Drive" : "Comparar dois IPAs") +
+    "\n\n1. Referência\n" + files[0].name + "\n" + sizeText(files[0].size) +
+    "\n\n2. Comparado\n" + files[1].name + "\n" + sizeText(files[1].size) +
+    "\n\n⚠️ Confirme em até 10 minutos. A seleção fica fixa.";
+}
+
+function confirmationKeyboard(code) {
+  // A reply keyboard sends normal message updates, so the existing webhook stays compatible.
+  return { keyboard: [[{text: "/confirm " + code}], [{text: "/invert " + code}, {text: "/cancel " + code}]],
+    resize_keyboard: true, one_time_keyboard: true, selective: true };
+}
+
+async function requestSelection(env, update, operation, files) {
+  const id = await jobId(env, update.update_id);
+  const code = id.slice(0, 16);
+  const key = "pending:" + code;
+  if (await env.FILEHUB_KV.get("job:" + id)) return;
+  const existing = await env.FILEHUB_KV.get(key, "json");
+  if (existing) return;
+  await env.FILEHUB_KV.put(key, JSON.stringify({id, operation, files, expires: Date.now()+CONFIRM_TTL*1000}),
+    {expirationTtl: CONFIRM_TTL});
+  await send(env, selectionText(operation, files), {reply_markup: confirmationKeyboard(code)});
+}
+
+async function confirmation(env, update, msg, command, arg) {
+  const code = arg.trim().toLowerCase();
+  const remove = {reply_markup:{remove_keyboard:true}};
+  if (!/^[a-f0-9]{16}$/.test(code)) {
+    await send(env, "⚠️ Use os botões da confirmação ou solicite novamente /multiple ou /compare.", remove);
+    return;
+  }
+  const key = "pending:" + code;
+  const pending = await env.FILEHUB_KV.get(key, "json");
+  if (!pending || pending.expires < Date.now() || !["multiple","compare"].includes(pending.operation)) {
+    await send(env, "⚠️ Confirmação expirada ou já utilizada.", remove);
+    return;
+  }
+  if (await env.FILEHUB_KV.get("job:" + pending.id)) {
+    await env.FILEHUB_KV.delete(key);
+    await send(env, "⚠️ Operação já solicitada.", remove);
+    return;
+  }
+  if (command === "cancel") {
+    await env.FILEHUB_KV.delete(key);
+    await send(env, "✅ Operação cancelada.", remove);
+    return;
+  }
+  if (command === "invert") {
+    const ttl = Math.ceil((pending.expires - Date.now()) / 1000);
+    if (ttl < 60) {
+      await env.FILEHUB_KV.delete(key);
+      await send(env, "⚠️ Confirmação próxima de expirar. Solicite novamente.", remove);
+      return;
+    }
+    pending.files.reverse();
+    await env.FILEHUB_KV.put(key, JSON.stringify(pending), {expirationTtl: ttl});
+    await send(env, selectionText(pending.operation, pending.files), {reply_markup: confirmationKeyboard(code)});
+    return;
+  }
+  // Confirm the original frozen selection; do not look up newer files.
+  await startJob(env, update, msg, pending.operation, {files:pending.files}, pending.id);
+  await env.FILEHUB_KV.delete(key);
 }
 
 async function handleUpdate(env, update) {
@@ -240,7 +317,7 @@ async function handleUpdate(env, update) {
   if (!match) return;
   const command = match[1].toLowerCase(), arg = (match[2] || "").trim();
   if (command === "start" || command === "help") {
-    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
+    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/multiple — enviar dois IPAs juntos ao Drive\n/inspect — gerar relatório técnico\n/extract — extrair componentes\n/compare — comparar dois IPAs\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
   } else if (command === "files") {
     const files = await recentFiles(env);
     await send(env, files.length ? "📁 Últimos IPAs\n\n" + files.map((f, i) =>
@@ -268,8 +345,23 @@ async function handleUpdate(env, update) {
       return;
     }
     await startJob(env, update, msg, "link", { message_id: msg.message_id, url: url.href });
-  } else if (["inspect", "extract", "compare"].includes(command)) {
-    await send(env, "Esse comando ainda está em desenvolvimento.");
+  } else if (["confirm","invert","cancel"].includes(command)) {
+    await confirmation(env, update, msg, command, arg);
+  } else if (["multiple", "compare"].includes(command)) {
+    if (arg) { await send(env, "Use /" + command + " sem argumentos."); return; }
+    const files = await recentFiles(env, 2);
+    if (files.length !== 2) { await send(env, "⚠️ Registre dois IPAs antes de continuar."); return; }
+    await requestSelection(env, update, command, files.reverse());
+  } else if (["inspect", "extract"].includes(command)) {
+    if (arg) { await send(env, "Use /" + command + " sem argumentos."); return; }
+    let file;
+    if (msg.reply_to_message?.document && validMessageId(msg.reply_to_message.message_id)) {
+      file = await env.FILEHUB_KV.get(fileKey(msg.reply_to_message.message_id), "json");
+    } else {
+      [file] = await recentFiles(env, 1);
+    }
+    if (!file) { await send(env, "⚠️ Registre um IPA primeiro."); return; }
+    await startJob(env, update, msg, command, {files:[file]});
   } else {
     await send(env, "Comando desconhecido. Use /help.");
   }
@@ -284,6 +376,32 @@ async function complete(env, id, request) {
   let text;
   if (body.ok) {
     const result = body.result;
+    if (["multiple","inspect","extract","compare"].includes(job.operation)) {
+      if (!result || typeof result.folder_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.folder_id) ||
+          typeof result.folder_path !== "string" || !result.folder_path.startsWith("/" + job.operation + "/") ||
+          !result.folder_path.endsWith("/") || /[\x00-\x1f\x7f]/.test(result.folder_path) ||
+          result.folder_path.length > 400 || !Array.isArray(result.files) ||
+          result.files.length < 1 || result.files.length > 12 ||
+          (job.operation === "multiple" && result.files.length !== 2) ||
+          result.files.some(f => !f || typeof f.name !== "string" || !f.name ||
+            f.name.length > 240 || /[\/\\\x00-\x1f\x7f]/.test(f.name) ||
+            !Number.isSafeInteger(f.size) || f.size <= 0 ||
+            typeof f.drive_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(f.drive_id) ||
+            !/^[a-f0-9]{64}$/.test(f.sha256 || ""))) {
+        return json({ok:false,error:"invalid_collection_result"},400);
+      }
+      const titles = {multiple:"✅ Dois IPAs disponíveis no Google Drive",
+        inspect:"✅ Relatório técnico concluído",extract:"✅ Extração concluída",
+        compare:"✅ Comparação técnica concluída"};
+      text = titles[job.operation] + "\n\n📁 Caminho: " + result.folder_path +
+        "\n\n" + result.files.map(f => "📦 " + f.name + " — " + sizeText(f.size)).join("\n") +
+        "\n\nhttps://drive.google.com/drive/folders/" + result.folder_id;
+      if (job.operation === "multiple" && Array.isArray(result.apps) && result.apps.length === 2 &&
+          (result.apps[0].version !== result.apps[1].version ||
+           result.apps[0].bundle_id !== result.apps[1].bundle_id)) {
+        text += "\n\n⚠️ Versões ou Bundle IDs diferentes; confira antes da análise.";
+      }
+    } else {
     if (!result || !safeName(result.name) || !Number.isSafeInteger(result.size) ||
         result.size <= 0 || result.size > MAX_BYTES || !/^[a-f0-9]{64}$/.test(result.sha256 || "")) {
       return json({ ok: false, error: "invalid_result" }, 400);
@@ -300,9 +418,10 @@ async function complete(env, id, request) {
         return json({ ok: false, error: "invalid_drive_id" }, 400);
       }
       text = (result.duplicate ? "✅ IPA já existente no Drive" : "✅ Upload concluído") +
-        "\n" + result.name + "\n" + sizeText(result.size) + "\nPasta: /ipa/" +
+        "\n" + result.name + "\n" + sizeText(result.size) + "\n📁 Caminho: /ipa/" + result.name +
         "\nhttps://drive.google.com/file/d/" + result.drive_id + "/view";
     } else return json({ ok: false }, 400);
+    }
   } else {
     const error = typeof body.error === "string" && /^[A-Za-z0-9_]{1,80}$/.test(body.error)
       ? body.error : "TransferError";
@@ -323,6 +442,10 @@ async function setup(env, url) {
   await tg(env, "setMyCommands", { commands: [
     { command: "ipa", description: "Enviar IPA ao Google Drive" },
     { command: "link", description: "Importar IPA de um link" },
+    { command: "multiple", description: "Enviar dois IPAs juntos ao Drive" },
+    { command: "inspect", description: "Gerar relatório técnico" },
+    { command: "extract", description: "Extrair componentes técnicos" },
+    { command: "compare", description: "Comparar dois IPAs" },
     { command: "files", description: "Mostrar últimos IPAs" },
     { command: "help", description: "Ajuda do FileHub" }
   ]});
@@ -339,7 +462,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.1.1" });
+      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.2.0" });
       if (url.pathname === "/telegram" && request.method === "POST") {
         if (!webhookAuthorized(request, env)) return json({ ok: false }, 403);
         await handleUpdate(env, await request.json());
