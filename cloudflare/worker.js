@@ -1,0 +1,321 @@
+// FileHub Worker — copy this entire file into the Cloudflare Worker editor.
+// Binding: FILEHUB_KV. Secrets: FILEHUB_WORKER_TOKEN, GITHUB_TOKEN,
+// TELEGRAM_BOT_TOKEN, TELEGRAM_OWNER_ID, TELEGRAM_WEBHOOK_SECRET.
+
+const REPO = "Lucas25Pedrosa/FileHub";
+const BRANCH = "main";
+const WORKFLOW = "transfer.yml";
+const JOB_TTL = 86400;
+const RESULT_TTL = 7 * 86400;
+const FILE_TTL = 30 * 86400;
+const MAX_BYTES = 1900 * 1024 * 1024;
+const encoder = new TextEncoder();
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
+  });
+}
+
+function same(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const x = encoder.encode(a), y = encoder.encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    diff |= (x[i] || 0) ^ (y[i] || 0);
+  }
+  return diff === 0;
+}
+
+function owner(env) {
+  const id = Number(env.TELEGRAM_OWNER_ID);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("owner_config");
+  return id;
+}
+
+function runnerAuthorized(request, env) {
+  return Boolean(env.FILEHUB_WORKER_TOKEN) &&
+    same(request.headers.get("Authorization"), "Bearer " + env.FILEHUB_WORKER_TOKEN);
+}
+
+function webhookAuthorized(request, env) {
+  return same(request.headers.get("X-Telegram-Bot-Api-Secret-Token"), env.TELEGRAM_WEBHOOK_SECRET);
+}
+
+async function tg(env, method, body) {
+  const res = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/" + method, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error("telegram_" + method);
+  return data.result;
+}
+
+async function send(env, text, extra = {}) {
+  return tg(env, "sendMessage", { chat_id: owner(env), text, ...extra });
+}
+
+async function notify(env, messageId, text) {
+  if (messageId) {
+    try {
+      await tg(env, "editMessageText", { chat_id: owner(env), message_id: messageId, text });
+      return;
+    } catch (_) {}
+  }
+  await send(env, text);
+}
+
+function validMessageId(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function safeName(value) {
+  if (typeof value !== "string" || !/\.ipa$/i.test(value)) return null;
+  const name = value.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, "_");
+  return name.length > 4 && name.length <= 220 ? name : null;
+}
+
+function sizeText(n) {
+  return Number.isFinite(n) ? (n / 1048576).toFixed(2) + " MiB" : "—";
+}
+
+function fileKey(id) {
+  return "ipa:" + String(id).padStart(20, "0");
+}
+
+async function recordFile(env, file) {
+  if (!validMessageId(file.message_id) || !safeName(file.name) ||
+      !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_BYTES) {
+    throw new Error("invalid_file");
+  }
+  const data = { message_id: file.message_id, name: safeName(file.name), size: file.size };
+  await env.FILEHUB_KV.put(fileKey(data.message_id), JSON.stringify(data), {
+    expirationTtl: FILE_TTL, metadata: data
+  });
+}
+
+async function recentFiles(env, count = 2) {
+  let cursor, files = [];
+  do {
+    const page = await env.FILEHUB_KV.list({ prefix: "ipa:", limit: 1000, ...(cursor ? { cursor } : {}) });
+    for (const key of page.keys) {
+      if (key.metadata && validMessageId(key.metadata.message_id)) files.push(key.metadata);
+    }
+    files.sort((a, b) => b.message_id - a.message_id);
+    files = files.slice(0, count);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return files;
+}
+
+async function jobId(env, updateId) {
+  const key = await crypto.subtle.importKey("raw", encoder.encode(env.FILEHUB_WORKER_TOKEN),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const data = await crypto.subtle.sign("HMAC", key, encoder.encode("telegram:" + updateId));
+  return Array.from(new Uint8Array(data), x => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function dispatch(env, id) {
+  const res = await fetch("https://api.github.com/repos/" + REPO +
+      "/actions/workflows/" + WORKFLOW + "/dispatches", {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + env.GITHUB_TOKEN,
+      "Accept": "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "FileHub-Worker"
+    },
+    body: JSON.stringify({ ref: BRANCH, inputs: { job_id: id } })
+  });
+  return res.status;
+}
+
+async function startJob(env, update, msg, operation, details) {
+  const id = await jobId(env, update.update_id);
+  const existing = await env.FILEHUB_KV.get("job:" + id, "json");
+  if (existing) return;
+  const progress = await send(env, operation === "ipa"
+    ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
+    : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.");
+  const job = {
+    operation, chat_id: owner(env), message_id: details.message_id,
+    progress_id: progress.message_id, created_at: Date.now(),
+    ...(operation === "link" ? { url: details.url } : { name: details.name, size: details.size })
+  };
+  await env.FILEHUB_KV.put("job:" + id, JSON.stringify(job), { expirationTtl: JOB_TTL });
+  // Never put URLs, Telegram IDs or file names into public Actions inputs.
+  let status;
+  try { status = await dispatch(env, id); }
+  catch (_) { status = 0; }
+  if (status < 200 || status >= 300) {
+    const uncertain = status === 0 || status >= 500;
+    const text = uncertain
+      ? "⚠️ Não foi possível confirmar o início da operação. Confira o Actions antes de repetir."
+      : "❌ GitHub recusou a operação (HTTP " + status + "). Verifique o token e as permissões.";
+    if (!uncertain) {
+      await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: false, error: "dispatch" }),
+        { expirationTtl: RESULT_TTL });
+    }
+    await notify(env, progress.message_id, text);
+  }
+}
+
+async function handleUpdate(env, update) {
+  const msg = update.message;
+  const uid = owner(env);
+  // Only the configured owner's private conversation can invoke anything.
+  if (!msg || msg.chat?.type !== "private" || msg.chat.id !== uid ||
+      msg.from?.id !== uid || msg.from?.is_bot || !validMessageId(msg.message_id) ||
+      !Number.isSafeInteger(update.update_id)) return;
+  const doc = msg.document;
+  if (doc) {
+    const name = safeName(doc.file_name);
+    if (!name) {
+      await send(env, "Envie somente arquivos .ipa.");
+      return;
+    }
+    if (!Number.isSafeInteger(doc.file_size) || doc.file_size <= 0 || doc.file_size > MAX_BYTES) {
+      await send(env, "❌ IPA fora do limite de tamanho (1.900 MiB).");
+      return;
+    }
+    // Redelivery does not create a second registry entry.
+    if (await env.FILEHUB_KV.get(fileKey(msg.message_id))) return;
+    await recordFile(env, { message_id: msg.message_id, name, size: doc.file_size });
+    await send(env, "✅ IPA registrado\n" + name + "\n" + sizeText(doc.file_size) +
+      "\nUse /ipa para enviar ao Drive.", { reply_parameters: { message_id: msg.message_id } });
+    return;
+  }
+  const text = typeof msg.text === "string" ? msg.text.trim() : "";
+  const match = text.match(/^\/([a-z]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
+  if (!match) return;
+  const command = match[1].toLowerCase(), arg = (match[2] || "").trim();
+  if (command === "start" || command === "help") {
+    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/files — mostrar os dois últimos IPAs\n/help — ajuda\n\nAcesso restrito ao proprietário.");
+  } else if (command === "files") {
+    const files = await recentFiles(env);
+    await send(env, files.length ? "📁 Últimos IPAs\n\n" + files.map((f, i) =>
+      (i + 1) + ". " + f.name + "\n" + sizeText(f.size)).join("\n\n") : "Nenhum IPA registrado.");
+  } else if (command === "ipa") {
+    if (arg) { await send(env, "Use /ipa sem argumentos."); return; }
+    let file;
+    const reply = msg.reply_to_message;
+    if (reply?.document && validMessageId(reply.message_id)) {
+      file = await env.FILEHUB_KV.get(fileKey(reply.message_id), "json");
+      if (!file) { await send(env, "Esse IPA ainda não está registrado. Encaminhe-o novamente."); return; }
+    } else {
+      [file] = await recentFiles(env, 1);
+    }
+    if (!file) { await send(env, "Encaminhe um IPA primeiro."); return; }
+    await startJob(env, update, msg, "ipa", file);
+  } else if (command === "link") {
+    let url;
+    try {
+      url = new URL(arg);
+      if (arg.length > 3500 || /\s/.test(arg) || url.protocol !== "https:" ||
+          url.username || url.password || url.hash || (url.port && url.port !== "443")) throw 0;
+    } catch (_) {
+      await send(env, "Use /link seguido de um link HTTPS direto para o IPA.");
+      return;
+    }
+    await startJob(env, update, msg, "link", { message_id: msg.message_id, url: url.href });
+  } else if (["inspect", "extract", "compare"].includes(command)) {
+    await send(env, "Esse comando ainda está em desenvolvimento.");
+  } else {
+    await send(env, "Comando desconhecido. Use /help.");
+  }
+}
+
+async function complete(env, id, request) {
+  const job = await env.FILEHUB_KV.get("job:" + id, "json");
+  if (!job) return json({ ok: false, error: "job_not_found" }, 404);
+  if (await env.FILEHUB_KV.get("result:" + id)) return json({ ok: true, duplicate: true });
+  const body = await request.json();
+  if (typeof body?.ok !== "boolean") return json({ ok: false, error: "invalid_result" }, 400);
+  let text;
+  if (body.ok) {
+    const result = body.result;
+    if (!result || !safeName(result.name) || !Number.isSafeInteger(result.size) ||
+        result.size <= 0 || result.size > MAX_BYTES || !/^[a-f0-9]{64}$/.test(result.sha256 || "")) {
+      return json({ ok: false, error: "invalid_result" }, 400);
+    }
+    if (job.operation === "link") {
+      if (result.chat_id !== owner(env) || !validMessageId(result.message_id)) {
+        return json({ ok: false, error: "invalid_message" }, 400);
+      }
+      await recordFile(env, result);
+      text = "✅ IPA importado e registrado\n" + result.name + "\n" + sizeText(result.size) +
+        "\nDisponível aqui no Telegram.";
+    } else if (job.operation === "ipa") {
+      if (typeof result.drive_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.drive_id)) {
+        return json({ ok: false, error: "invalid_drive_id" }, 400);
+      }
+      text = (result.duplicate ? "✅ IPA já existente no Drive" : "✅ Upload concluído") +
+        "\n" + result.name + "\n" + sizeText(result.size) + "\nPasta: /ipa/" +
+        "\nhttps://drive.google.com/file/d/" + result.drive_id + "/view";
+    } else return json({ ok: false }, 400);
+  } else {
+    const error = typeof body.error === "string" && /^[A-Za-z0-9_]{1,80}$/.test(body.error)
+      ? body.error : "TransferError";
+    text = "❌ Operação não concluída (" + error + ").\nVerifique a execução no GitHub Actions.";
+  }
+  await env.FILEHUB_KV.put("result:" + id, JSON.stringify({ ok: body.ok, finished_at: Date.now() }),
+    { expirationTtl: RESULT_TTL });
+  try { await notify(env, job.progress_id, text); } catch (_) {}
+  return json({ ok: true });
+}
+
+async function setup(env, url) {
+  owner(env);
+  if (!env.FILEHUB_KV || !env.GITHUB_TOKEN || !env.TELEGRAM_BOT_TOKEN ||
+      !/^[A-Za-z0-9_-]{16,256}$/.test(env.TELEGRAM_WEBHOOK_SECRET || "")) {
+    return json({ ok: false, error: "missing_configuration" }, 400);
+  }
+  await tg(env, "setMyCommands", { commands: [
+    { command: "ipa", description: "Enviar IPA ao Google Drive" },
+    { command: "link", description: "Importar IPA de um link" },
+    { command: "files", description: "Mostrar últimos IPAs" },
+    { command: "help", description: "Ajuda do FileHub" }
+  ]});
+  await tg(env, "setWebhook", {
+    url: url.origin + "/telegram", secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+    allowed_updates: ["message"], max_connections: 1, drop_pending_updates: false
+  });
+  const info = await tg(env, "getWebhookInfo", {});
+  return json({ ok: info.url === url.origin + "/telegram", webhook: "configured" },
+    info.url === url.origin + "/telegram" ? 200 : 502);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "0.1.0" });
+      if (url.pathname === "/telegram" && request.method === "POST") {
+        if (!webhookAuthorized(request, env)) return json({ ok: false }, 403);
+        await handleUpdate(env, await request.json());
+        return json({ ok: true });
+      }
+      if (url.pathname === "/setup-webhook" && request.method === "POST") {
+        if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
+        return setup(env, url);
+      }
+      const match = url.pathname.match(/^\/jobs\/([a-f0-9]{64})(\/result)?$/);
+      if (!match) return json({ ok: false }, 404);
+      if (!runnerAuthorized(request, env)) return json({ ok: false }, 403);
+      const id = match[1];
+      if (match[2] && request.method === "POST") return await complete(env, id, request);
+      if (!match[2] && request.method === "GET") {
+        if (await env.FILEHUB_KV.get("result:" + id)) return json({ ok: false, error: "already_finished" }, 409);
+        const job = await env.FILEHUB_KV.get("job:" + id, "json");
+        return job ? json(job) : json({ ok: false, error: "job_not_found" }, 404);
+      }
+      return json({ ok: false }, 405);
+    } catch (_) {
+      // Never include credentials, input URLs, file names or stack traces in errors.
+      return json({ ok: false, error: "internal_error" }, 500);
+    }
+  }
+};
