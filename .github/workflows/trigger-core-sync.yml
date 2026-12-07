@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
-      SYNC_MODE: validate
+      SYNC_MODE: apply
       PACKAGE_FOLDER: watusi_1.2
       PACKAGE_SHA256: 9bcbbe4aaa13fd58a608f64aed05921f24631fc8229607031d06acccc7cdeb95
       MANIFEST_SHA256: 1b5920642fadd826cbf3af1c83b03aff845f04f3ab6cb974ea6731bd70cede7c
