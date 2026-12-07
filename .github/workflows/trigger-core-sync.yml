@@ -1,0 +1,31 @@
+name: Temporary Core Sync trigger
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trigger-core-sync.yml']
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SYNC_MODE: validate
+      PACKAGE_FOLDER: watusi_1.2
+      PACKAGE_SHA256: 9bcbbe4aaa13fd58a608f64aed05921f24631fc8229607031d06acccc7cdeb95
+      MANIFEST_SHA256: 1b5920642fadd826cbf3af1c83b03aff845f04f3ab6cb974ea6731bd70cede7c
+    steps:
+      - name: Dispatch approved permanent workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f "mode=$SYNC_MODE" -f "package_folder=$PACKAGE_FOLDER" -f "package_sha256=$PACKAGE_SHA256" -f "manifest_sha256=$MANIFEST_SHA256" >/dev/null 2>&1; then
+            echo "::error::Core Sync dispatch failed."
+            exit 1
+          fi
+          echo "Core Sync dispatched successfully."
