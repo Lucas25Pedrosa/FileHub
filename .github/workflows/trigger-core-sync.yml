@@ -1,4 +1,4 @@
-name: RXTikTok 2.1.1 - validate Core sync
+name: RXTikTok 2.1.1 - apply Core sync
 on:
   push:
     branches: [main]
@@ -15,7 +15,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: Lucas25Pedrosa/FileHub
     steps:
-      - name: Dispatch validation and verify result
+      - name: Dispatch approved update and verify result
         shell: bash
         run: |
           set -euo pipefail
@@ -24,11 +24,11 @@ jobs:
             -f package_folder=rxtiktok-2.1.1-20261208-2039b8a0d30c \
             -f package_sha256=3220ff5f8da71ef70d32a650747d018359d94aa68011fbb1fe3d515068b45c76 \
             -f manifest_sha256=7dd5c3f476d5a886f81b7a3ba5fd9dad7038f1dce703fd18a8b108f2303c4a3a \
-            -f mode=validate
+            -f mode=apply
           for attempt in $(seq 1 30); do
             id=$(gh run list --workflow core-sync.yml --branch main --event workflow_dispatch --limit 10 --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"$started\")] | if length == 1 then .[0].databaseId else empty end")
             if [ -n "$id" ]; then
-              echo "Validation run: $id"
+              echo "Apply run: $id"
               gh run watch "$id" --exit-status
               exit 0
             fi
