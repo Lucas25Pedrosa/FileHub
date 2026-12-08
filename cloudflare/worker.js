@@ -10,6 +10,7 @@ const CONFIRM_TTL = 600;
 const RESULT_TTL = 7 * 86400;
 const FILE_TTL = 30 * 86400;
 const MAX_BYTES = 1900 * 1024 * 1024;
+const DRIVE_FILE_LIMIT = 250000000;
 const encoder = new TextEncoder();
 
 function json(data, status = 200) {
@@ -125,6 +126,57 @@ function safeName(value) {
   return name.length > 4 && name.length <= 220 ? name : null;
 }
 
+function documentName(value) {
+  if (typeof value !== "string") return null;
+  const name = value.trim();
+  return name && name !== "." && name !== ".." && name.length <= 220 &&
+    encoder.encode(name).length <= 240 && !/[\/\\\x00-\x1f\x7f]/.test(name) ? name : null;
+}
+function documentDetails(msg) {
+  if (!msg?.document || !validMessageId(msg.message_id)) return null;
+  const doc = msg.document;
+  const name = documentName(doc.file_name || ("arquivo_" + msg.message_id));
+  if (!name || !Number.isSafeInteger(doc.file_size) ||
+      doc.file_size <= 0 || doc.file_size > MAX_BYTES) return null;
+  return {message_id:msg.message_id,name,size:doc.file_size};
+}
+const driveId = v => typeof v === "string" && /^[A-Za-z0-9_-]+$/.test(v);
+const hashValid = v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const resultName = v => typeof v === "string" && v.length > 0 && v.length <= 240 &&
+  v !== "." && v !== ".." && !/[\/\\\x00-\x1f\x7f]/.test(v);
+const physicalFile = f => Boolean(f && resultName(f.name) &&
+  Number.isSafeInteger(f.size) && f.size > 0 && driveId(f.drive_id) && hashValid(f.sha256));
+function splitProduct(f) {
+  if (!f || f.split !== true || !resultName(f.name) || !hashValid(f.sha256) ||
+      !Number.isSafeInteger(f.size) || f.size <= DRIVE_FILE_LIMIT ||
+      !driveId(f.folder_id) || !resultName(f.folder_name) ||
+      !f.folder_name.startsWith("split_" + f.sha256 + "_") ||
+      !Array.isArray(f.parts) || f.parts.length < 2 || f.parts.length > 100 ||
+      f.parts.length !== Math.ceil(f.size / DRIVE_FILE_LIMIT) ||
+      !physicalFile(f.manifest) || f.manifest.name !== "manifest.json" ||
+      f.manifest.size > DRIVE_FILE_LIMIT || !physicalFile(f.checksums) ||
+      f.checksums.name !== "SHA256SUMS.txt" || f.checksums.size > DRIVE_FILE_LIMIT) return false;
+  const ids = new Set([f.manifest.drive_id, f.checksums.drive_id]);
+  if(ids.size !== 2) return false;
+  let total=0;
+  for(let i=0;i<f.parts.length;i++) {
+    const p=f.parts[i];
+    if(!physicalFile(p) || p.index !== i+1 ||
+      p.name !== "part" + String(i+1).padStart(3,"0") ||
+      p.size !== Math.min(DRIVE_FILE_LIMIT, f.size-total) || ids.has(p.drive_id)) return false;
+    ids.add(p.drive_id);
+    total+=p.size;
+  }
+  return total===f.size;
+}
+function validProduct(f, splitEnabled) {
+  if (f?.split === true) return splitEnabled && splitProduct(f);
+  return physicalFile(f) && (!splitEnabled || f.size <= DRIVE_FILE_LIMIT);
+}
+function productText(f) {
+  return "📦 " + f.name + " — " + sizeText(f.size) +
+    (f.split ? "\n   " + f.parts.length + " partes • SHA-256 verificado • manifest.json" : "");
+}
 function sizeText(n) {
   return Number.isFinite(n) ? (n / 1048576).toFixed(2) + " MiB" : "—";
 }
@@ -199,7 +251,7 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
     ? "⏳ Repetindo /" + operation + " com os dados originais."
     : grouped
     ? titles[operation] + "\n" + details.files.map(f => f.name).join("\n")
-    : operation === "ipa"
+    : ["ipa","upload"].includes(operation)
       ? "⏳ Upload ao Google Drive solicitado.\n" + details.name + "\n" + sizeText(details.size)
       : "⏳ Importação de IPA solicitada.\nO arquivo será enviado aqui no Telegram.");
   const job = {
@@ -213,6 +265,7 @@ async function startJob(env, update, msg, operation, details, confirmedId = null
   job.chat_id = owner(env);
   job.progress_id = progress.message_id;
   job.created_at = Date.now();
+  job.split_version = 1; // New runner result format; older jobs remain compatible.
   await env.FILEHUB_KV.put("job:" + id, JSON.stringify(job), { expirationTtl: JOB_TTL,
     metadata: {created_at: job.created_at, operation} });
   // Never put URLs, Telegram IDs or file names into public Actions inputs.
@@ -374,20 +427,30 @@ async function handleUpdate(env, update) {
       !Number.isSafeInteger(update.update_id)) return;
   const doc = msg.document;
   if (doc) {
-    const name = safeName(doc.file_name);
-    if (!name) {
-      await send(env, "Envie somente arquivos .ipa.");
+    const file = documentDetails(msg);
+    if (!file) {
+      await send(env, "❌ Nome ou tamanho inválido (limite de 1.900 MiB).");
       return;
     }
-    if (!Number.isSafeInteger(doc.file_size) || doc.file_size <= 0 || doc.file_size > MAX_BYTES) {
-      await send(env, "❌ IPA fora do limite de tamanho (1.900 MiB).");
+    const last = await env.FILEHUB_KV.get("upload:last", "json");
+    if (!last || file.message_id >= last.message_id) {
+      await env.FILEHUB_KV.put("upload:last", JSON.stringify(file), {expirationTtl:FILE_TTL});
+    }
+    const isIPA = Boolean(safeName(file.name));
+    const alreadyRegistered = isIPA && await env.FILEHUB_KV.get(fileKey(file.message_id));
+    if (isIPA && !alreadyRegistered) await recordFile(env,file);
+    if (/^\/upload(?:@[A-Za-z0-9_]+)?$/i.test(String(msg.caption || "").trim())) {
+      await startJob(env,update,msg,"upload",file);
       return;
     }
-    // Redelivery does not create a second registry entry.
-    if (await env.FILEHUB_KV.get(fileKey(msg.message_id))) return;
-    await recordFile(env, { message_id: msg.message_id, name, size: doc.file_size });
-    await send(env, "✅ IPA registrado\n" + name + "\n" + sizeText(doc.file_size) +
-      "\nUse /ipa para enviar ao Drive.", { reply_parameters: { message_id: msg.message_id } });
+    if (alreadyRegistered) return;
+    if (isIPA) {
+      await send(env, "✅ IPA registrado\n" + file.name + "\n" + sizeText(file.size) +
+        "\nUse /ipa para enviar ao Drive.", { reply_parameters: { message_id: msg.message_id } });
+    } else {
+      await send(env, "✅ Arquivo registrado\n" + file.name + "\n" + sizeText(file.size) +
+        "\nUse /upload para enviar ao Drive.", {reply_parameters:{message_id:msg.message_id}});
+    }
     return;
   }
   const text = typeof msg.text === "string" ? msg.text.trim() : "";
@@ -396,7 +459,7 @@ async function handleUpdate(env, update) {
   const command = match[1].toLowerCase(), arg = (match[2] || "").trim();
   if (command === "start" || command === "help") {
     try { await syncCommands(env); } catch (_) {} // refresh menu for owner without re-registering webhook
-    await send(env, "📁 FileHub\n\nEncaminhe um IPA para registrá-lo.\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/multiple — enviar dois IPAs juntos ao Drive\n/inspect — gerar relatório técnico\n/extract — extrair componentes\n/compare — comparar dois IPAs\n/files — mostrar os dois últimos IPAs\n/status — consultar operações\n/retry — repetir última falha\n/clear — limpar seleção\n/storage — consultar espaço do Drive\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
+    await send(env, "📁 FileHub\n\nEncaminhe um arquivo para registrá-lo.\n/upload — enviar qualquer documento ao Drive\n/ipa — enviar o último IPA ao Google Drive\n/link URL — baixar um IPA e receber aqui\n/multiple — enviar dois IPAs juntos ao Drive\n/inspect — gerar relatório técnico\n/extract — extrair componentes\n/compare — comparar dois IPAs\n/files — mostrar os dois últimos IPAs\n/status — consultar operações\n/retry — repetir última falha\n/clear — limpar seleção\n/storage — consultar espaço do Drive\n/help — ajuda\n\n🛡️ Acesso restrito ao proprietário.");
   } else if (command === "files") {
     const files = await recentFiles(env);
     await send(env, files.length ? "📁 Últimos IPAs\n\n" + files.map((f, i) =>
@@ -410,10 +473,22 @@ async function handleUpdate(env, update) {
     // A selection cutoff does not delete Telegram messages, Drive files, or job history.
     const old=Number(await env.FILEHUB_KV.get("selection:cutoff"))||0;
     await env.FILEHUB_KV.put("selection:cutoff",String(Math.max(old,msg.message_id)));
-    await send(env,"✅ Seleção limpa. Encaminhe novos IPAs.\nNenhum arquivo foi apagado; operações em andamento continuam.",{reply_markup:{remove_keyboard:true}});
+    await send(env,"✅ Seleção limpa. Encaminhe novos arquivos.\nNenhum arquivo foi apagado; operações em andamento continuam.",{reply_markup:{remove_keyboard:true}});
   } else if (command === "storage") {
     if(arg){await send(env,"Use /storage sem argumentos.");return;}
     await startJob(env,update,msg,"storage",{});
+  } else if (command === "upload") {
+    if (arg) { await send(env,"Use /upload sem argumentos ou como legenda do documento."); return; }
+    const reply=msg.reply_to_message;
+    const cutoff=Number(await env.FILEHUB_KV.get("selection:cutoff"))||0;
+    let file=reply ? documentDetails(reply) : await env.FILEHUB_KV.get("upload:last","json");
+    if (!file || file.message_id <= cutoff || !validMessageId(file.message_id) ||
+        !documentName(file.name) || !Number.isSafeInteger(file.size) ||
+        file.size <= 0 || file.size > MAX_BYTES) {
+      await send(env,"Envie um documento ou responda diretamente a ele com /upload.");
+      return;
+    }
+    await startJob(env,update,msg,"upload",file);
   } else if (command === "ipa") {
     if (arg) { await send(env, "Use /ipa sem argumentos."); return; }
     let file;
@@ -482,17 +557,13 @@ async function complete(env, id, request) {
       if(result.usageInDrive!==undefined)text+="\nDrive: "+gb(result.usageInDrive);
       if(result.usageInDriveTrash!==undefined)text+="\nLixeira do Drive: "+gb(result.usageInDriveTrash);
     } else if (["multiple","inspect","extract","compare"].includes(job.operation)) {
-      if (!result || typeof result.folder_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.folder_id) ||
+      if (!result || !driveId(result.folder_id) ||
           typeof result.folder_path !== "string" || !result.folder_path.startsWith("/" + job.operation + "/") ||
           !result.folder_path.endsWith("/") || /[\x00-\x1f\x7f]/.test(result.folder_path) ||
           result.folder_path.length > 400 || !Array.isArray(result.files) ||
           result.files.length < 1 || result.files.length > 12 ||
           (job.operation === "multiple" && result.files.length !== 2) ||
-          result.files.some(f => !f || typeof f.name !== "string" || !f.name ||
-            f.name.length > 240 || /[\/\\\x00-\x1f\x7f]/.test(f.name) ||
-            !Number.isSafeInteger(f.size) || f.size <= 0 ||
-            typeof f.drive_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(f.drive_id) ||
-            !/^[a-f0-9]{64}$/.test(f.sha256 || ""))) {
+          result.files.some(f => !validProduct(f, job.split_version === 1))) {
         return json({ok:false,error:"invalid_collection_result"},400);
       }
       const titles = {multiple:"✅ Dois IPAs disponíveis no Google Drive",
@@ -500,7 +571,7 @@ async function complete(env, id, request) {
         compare:"✅ Comparação técnica concluída"};
       destination = result.folder_path;
       text = titles[job.operation] + "\n\n📁 Caminho: " + result.folder_path +
-        "\n\n" + result.files.map(f => "📦 " + f.name + " — " + sizeText(f.size)).join("\n") +
+        "\n\n" + result.files.map(productText).join("\n") +
         "\n\nhttps://drive.google.com/drive/folders/" + result.folder_id;
       if (job.operation === "multiple" && Array.isArray(result.apps) && result.apps.length === 2 &&
           (result.apps[0].version !== result.apps[1].version ||
@@ -508,7 +579,7 @@ async function complete(env, id, request) {
         text += "\n\n⚠️ Versões ou Bundle IDs diferentes; confira antes da análise.";
       }
     } else {
-    if (!result || !safeName(result.name) || !Number.isSafeInteger(result.size) ||
+    if (!result || !(job.operation === "upload" ? documentName(result.name) : safeName(result.name)) || !Number.isSafeInteger(result.size) ||
         result.size <= 0 || result.size > MAX_BYTES || !/^[a-f0-9]{64}$/.test(result.sha256 || "")) {
       return json({ ok: false, error: "invalid_result" }, 400);
     }
@@ -519,14 +590,25 @@ async function complete(env, id, request) {
       await recordFile(env, result);
       text = "✅ IPA importado e registrado\n" + result.name + "\n" + sizeText(result.size) +
         "\nDisponível aqui no Telegram.";
-    } else if (job.operation === "ipa") {
-      if (typeof result.drive_id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.drive_id)) {
-        return json({ ok: false, error: "invalid_drive_id" }, 400);
+    } else if (["ipa","upload"].includes(job.operation)) {
+      if (!validProduct(result, job.split_version === 1) ||
+          (job.operation === "upload" && (result.name !== job.name || result.size !== job.size))) {
+        return json({ok:false,error:"invalid_drive_result"},400);
       }
-      destination = "/ipa/" + result.name;
-      text = (result.duplicate ? "✅ IPA já existente no Drive" : "✅ Upload concluído") +
-        "\n" + result.name + "\n" + sizeText(result.size) + "\n📁 Caminho: /ipa/" + result.name +
-        "\nhttps://drive.google.com/file/d/" + result.drive_id + "/view";
+      const root = "/" + job.operation + "/";
+      if (result.split) {
+        destination = root + result.folder_name + "/";
+        text = (result.duplicate ? "✅ Arquivo já existente no Drive" : "✅ Upload concluído") +
+          "\n" + productText(result) + "\n📁 Caminho: " + destination +
+          "\n🔐 Integridade SHA-256: verificada\n" +
+          result.parts.map(p=>p.name+" — "+sizeText(p.size)).join("\n") +
+          "\n\nhttps://drive.google.com/drive/folders/" + result.folder_id;
+      } else {
+        destination = root + result.name;
+        text = (result.duplicate ? "✅ Arquivo já existente no Drive" : "✅ Upload concluído") +
+          "\n" + result.name + "\n" + sizeText(result.size) + "\n📁 Caminho: " + destination +
+          "\nhttps://drive.google.com/file/d/" + result.drive_id + "/view";
+      }
     } else return json({ ok: false }, 400);
     }
   } else {
@@ -587,6 +669,7 @@ async function setup(env, url) {
 async function syncCommands(env) {
   await tg(env, "setMyCommands", { scope: {type:"chat",chat_id:owner(env)}, commands: [
     { command: "ipa", description: "Enviar IPA ao Google Drive" },
+    { command: "upload", description: "Enviar qualquer documento ao Drive" },
     { command: "link", description: "Importar IPA de um link" },
     { command: "multiple", description: "Enviar dois IPAs juntos ao Drive" },
     { command: "inspect", description: "Gerar relatório técnico" },
@@ -605,7 +688,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "1.0.0" });
+      if (url.pathname === "/" && request.method === "GET") return json({ service: "FileHub", version: "1.1.0" });
       if (url.pathname === "/telegram" && request.method === "POST") {
         if (!webhookAuthorized(request, env)) return json({ ok: false }, 403);
         await handleUpdate(env, await request.json());
