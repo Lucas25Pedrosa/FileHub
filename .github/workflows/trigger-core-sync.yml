@@ -1,0 +1,38 @@
+name: RXTikTok 2.1.1 - validate Core sync
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trigger-core-sync.yml
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Lucas25Pedrosa/FileHub
+    steps:
+      - name: Dispatch validation and verify result
+        shell: bash
+        run: |
+          set -euo pipefail
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run core-sync.yml --ref main \
+            -f package_folder=rxtiktok-2.1.1-20261208-2039b8a0d30c \
+            -f package_sha256=3220ff5f8da71ef70d32a650747d018359d94aa68011fbb1fe3d515068b45c76 \
+            -f manifest_sha256=7dd5c3f476d5a886f81b7a3ba5fd9dad7038f1dce703fd18a8b108f2303c4a3a \
+            -f mode=validate
+          for attempt in $(seq 1 30); do
+            id=$(gh run list --workflow core-sync.yml --branch main --event workflow_dispatch --limit 10 --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"$started\")] | if length == 1 then .[0].databaseId else empty end")
+            if [ -n "$id" ]; then
+              echo "Validation run: $id"
+              gh run watch "$id" --exit-status
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Could not uniquely identify dispatched run"
+          exit 1
