@@ -1,0 +1,17 @@
+name: Temporary Regram 7.4 Core sync apply
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trigger-core-sync.yml']
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch approved apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=apply -f package_folder=job-20261210-8cf43b7d -f package_sha256=0c07fee26977a2ae1dfc68bb720ee33cd0d4379878f97c624e5d7367e76e0727 -f manifest_sha256=d75f92db6d7ca1d734c6dea3ce5e71b3ad8fc98c4018916c06eb75d442e747e2
