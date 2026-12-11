@@ -87,6 +87,34 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
         run: |
           "$RUNNER_TEMP/nfb-venv/bin/python" "$RUNNER_TEMP/nfb_7421_drive.py" download "$GITHUB_WORKSPACE/nfb/packages/com.atebits.Tweetie2.ipa"
+      - name: Prepare missing CallessKit build and packaging checks
+        working-directory: nfb
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          sed -i '' "s/^TARGET :=.*$/TARGET := iphone:clang:$SDK_VER:15.0/" deps/CallessKit/Makefile
+          make -C deps/CallessKit
+          CALLKIT="$(find deps/CallessKit/.theos -type f -name CallessKit.dylib -print -quit)"
+          test -n "$CALLKIT" && test -s "$CALLKIT"
+          cp "$CALLKIT" "$RUNNER_TEMP/CallessKit.dylib"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build.sh")
+          s = p.read_text()
+          marker = "        cyan -i packages/com.atebits.Tweetie2.ipa"
+          assert s.count(marker) == 2 or s.count(marker) == 1
+          preflight = """        mkdir -p .theos/obj/debug
+                  cp "$RUNNER_TEMP/CallessKit.dylib" .theos/obj/debug/CallessKit.dylib
+                  for binary in BHTwitter libbhFLEX zxPluginsInject CallessKit; do
+                    test -s ".theos/obj/debug/$binary.dylib" || { echo "error: missing $binary.dylib"; exit 1; }
+                  done
+          """
+          s = s.replace(marker, preflight + marker, 1)
+          s = s.replace("-o packages/NeoFreeBird-sideloaded --ignore-encrypted", "-o packages/NeoFreeBird-sideloaded.ipa --ignore-encrypted")
+          p.write_text(s)
+          PY
+          bash -n build.sh
+          echo "CallessKit built; packaging input checks configured."
       - name: Build and inject diagnostic IPA
         working-directory: nfb
         run: |
@@ -97,7 +125,7 @@ jobs:
           lines = pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()
           patterns = r"error:|fatal error:|undefined symbols|symbol\(s\) not found|no such file|not found|no rule to make|traceback|[A-Za-z]+Error:|\*\*\*|failed|building the ipa|injecting|preparing to compile"
           selected = [line for line in lines if re.search(patterns,line,re.I)]
-          for line in selected[-35:]:
+          for line in (selected[-20:] + lines[-35:]):
               line = re.sub(r"https?://\S+", "[URL]", line)
               line = re.sub(r"(?i)(authorization|cookie|token|password|secret)\s*[:=]\s*\S+", r"\1=[REDACTED]", line)
               line = re.sub(r"[A-Za-z0-9_+/=-]{40,}", "[REDACTED]", line)
