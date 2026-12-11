@@ -87,34 +87,30 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
         run: |
           "$RUNNER_TEMP/nfb-venv/bin/python" "$RUNNER_TEMP/nfb_7421_drive.py" download "$GITHUB_WORKSPACE/nfb/packages/com.atebits.Tweetie2.ipa"
-      - name: Prepare missing CallessKit build and packaging checks
+      - name: Configure diagnostic IPA packaging without optional CallessKit
         working-directory: nfb
         run: |
           set -euo pipefail
-          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
-          sed -i '' "s/^TARGET :=.*$/TARGET := iphone:clang:$SDK_VER:15.0/" deps/CallessKit/Makefile
-          make -C deps/CallessKit
-          CALLKIT="$(find deps/CallessKit/.theos -type f -name CallessKit.dylib -print -quit)"
-          test -n "$CALLKIT" && test -s "$CALLKIT"
-          cp "$CALLKIT" "$RUNNER_TEMP/CallessKit.dylib"
           python3 - <<'PY'
           from pathlib import Path
           p = Path("build.sh")
           s = p.read_text()
           marker = "        cyan -i packages/com.atebits.Tweetie2.ipa"
-          assert s.count(marker) == 2 or s.count(marker) == 1
-          preflight = """        mkdir -p .theos/obj/debug
-                  cp "$RUNNER_TEMP/CallessKit.dylib" .theos/obj/debug/CallessKit.dylib
-                  for binary in BHTwitter libbhFLEX zxPluginsInject CallessKit; do
+          assert s.count(marker) == 2
+          preflight = """        for binary in BHTwitter libbhFLEX zxPluginsInject; do
                     test -s ".theos/obj/debug/$binary.dylib" || { echo "error: missing $binary.dylib"; exit 1; }
                   done
+                  test -d "layout/Library/Application Support/BHT/BHTwitter.bundle"
           """
           s = s.replace(marker, preflight + marker, 1)
-          s = s.replace("-o packages/NeoFreeBird-sideloaded --ignore-encrypted", "-o packages/NeoFreeBird-sideloaded.ipa --ignore-encrypted")
+          s = s.replace("-o packages/NeoFreeBird-sideloaded --ignore-encrypted", "-o packages/NeoFreeBird-sideloaded.ipa --ignore-encrypted", 1)
+          old = "BHTwitter.bundle " + chr(92) + "\n          .theos/obj/debug/CallessKit.dylib"
+          assert s.count(old) == 2, "Unexpected upstream packaging command"
+          s = s.replace(old, "BHTwitter.bundle", 1)
           p.write_text(s)
           PY
           bash -n build.sh
-          echo "CallessKit built; packaging input checks configured."
+          echo "Diagnostic packaging configured without optional CallessKit."
       - name: Build and inject diagnostic IPA
         working-directory: nfb
         run: |
