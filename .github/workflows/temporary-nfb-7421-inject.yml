@@ -71,6 +71,15 @@ jobs:
           ln -s "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VER}.sdk"
           sed -i '' "s/^TARGET :=.*$/TARGET := iphone:clang:${SDK_VER}:15.0/" Makefile
           test "$(sed -n 's/^Version: //p' control)" = "7.4.2.1"
+      - name: Install required legacy iOS SDK for zxPluginsInject
+        run: |
+          set -euo pipefail
+          git clone -n --depth=1 --filter=tree:0 https://github.com/xybp888/iOS-SDKs "$RUNNER_TEMP/legacy-ios-sdks"
+          git -C "$RUNNER_TEMP/legacy-ios-sdks" sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git -C "$RUNNER_TEMP/legacy-ios-sdks" checkout
+          mv "$RUNNER_TEMP/legacy-ios-sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          test -f "$THEOS/sdks/iPhoneOS16.5.sdk/SDKSettings.plist"
+          echo "iOS 16.5 SDK installed for zxPluginsInject."
       - name: Download and validate original from private Drive
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
