@@ -1,4 +1,4 @@
-name: Temporary Regram 7.4.1 Core sync validate
+name: Temporary Regram 7.4.1 Core sync apply
 on:
   push:
     branches: [main]
@@ -10,8 +10,8 @@ jobs:
     if: github.repository == 'Lucas25Pedrosa/FileHub'
     runs-on: ubuntu-latest
     steps:
-      - name: Dispatch validation
+      - name: Dispatch approved apply
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=validate -f package_folder=job-20261211-regram741-e5fbb3f3 -f package_sha256=e5fbb3f30221f399ef06ee5e23d13fa374905b89443e3d825aad61027e82e7af -f manifest_sha256=74df2732291aa3fd83926220d71af2a006d1b77c4f6e353091a233ebe2d8a197
+          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=apply -f package_folder=job-20261211-regram741-e5fbb3f3 -f package_sha256=e5fbb3f30221f399ef06ee5e23d13fa374905b89443e3d825aad61027e82e7af -f manifest_sha256=74df2732291aa3fd83926220d71af2a006d1b77c4f6e353091a233ebe2d8a197
