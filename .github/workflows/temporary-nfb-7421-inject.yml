@@ -82,7 +82,21 @@ jobs:
         working-directory: nfb
         run: |
           set -euo pipefail
-          ./build.sh --sideloaded >"$RUNNER_TEMP/nfb-build.log" 2>&1 || { echo "::error::Diagnostic IPA build failed; private build output withheld."; exit 1; }
+          if ! ./build.sh --sideloaded >"$RUNNER_TEMP/nfb-build.log" 2>&1; then
+            python3 - "$RUNNER_TEMP/nfb-build.log" <<'PY'
+          import re, sys, pathlib
+          lines = pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          patterns = r"error:|fatal error:|undefined symbols|symbol\(s\) not found|no such file|not found|no rule to make|traceback|[A-Za-z]+Error:|\*\*\*|failed|building the ipa|injecting|preparing to compile"
+          selected = [line for line in lines if re.search(patterns,line,re.I)]
+          for line in selected[-35:]:
+              line = re.sub(r"https?://\S+", "[URL]", line)
+              line = re.sub(r"(?i)(authorization|cookie|token|password|secret)\s*[:=]\s*\S+", r"\1=[REDACTED]", line)
+              line = re.sub(r"[A-Za-z0-9_+/=-]{40,}", "[REDACTED]", line)
+              print(re.sub(r"[\x00-\x1f\x7f]", "", line)[:350])
+          PY
+            echo "::error::Diagnostic IPA build failed; filtered build errors above."
+            exit 1
+          fi
           test -s packages/NeoFreeBird-sideloaded.ipa
           echo "Diagnostic IPA assembled."
       - name: Validate and upload directly to private Drive
