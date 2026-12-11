@@ -1,0 +1,102 @@
+name: Temporary NFB diagnostics IPA
+on:
+  push:
+    branches: [temporary/nfb-7.4.2.1-inject]
+    paths: ['.github/workflows/temporary-nfb-7421-inject.yml']
+permissions:
+  contents: read
+concurrency:
+  group: nfb-7421-one-time-injection
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/temporary/nfb-7.4.2.1-inject'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
+    steps:
+      - name: Checkout exact diagnostic source
+        uses: actions/checkout@v4
+        with:
+          repository: Lucas25Pedrosa/app
+          ref: 731b90844d42d38a4203e3db7a78f7bea88dcd06
+          path: nfb
+          submodules: recursive
+          persist-credentials: false
+      - name: Fetch private one-time transfer helper
+        env:
+          CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/filehub-auth.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat > "$tmp/askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "$CORE_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$tmp/askpass"
+          export GIT_ASKPASS="$tmp/askpass" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git -c credential.helper= clone --quiet --depth 1 --single-branch --branch temporary/nfb-7.4.2.1-inject --no-tags --no-recurse-submodules https://github.com/Lucas25Pedrosa/FileHub-Core.git "$tmp/core" >"$tmp/clone.log" 2>&1 || { echo "::error::Private helper checkout failed"; exit 1; }
+          test "$(git -C "$tmp/core" rev-parse HEAD)" = "fd925d982d1c9125c6cb883088e7d927da7b457f"
+          cp "$tmp/core/temporary/nfb_7421_drive.py" "$RUNNER_TEMP/nfb_7421_drive.py"
+      - name: Install build and transfer tools
+        run: |
+          brew install make dpkg ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/nfb-venv"
+          "$RUNNER_TEMP/nfb-venv/bin/pip" install requests https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          echo "$RUNNER_TEMP/nfb-venv/bin" >> "$GITHUB_PATH"
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          ref: master
+          path: theos
+          submodules: recursive
+          persist-credentials: false
+      - name: Use installed iOS SDK
+        working-directory: nfb
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$THEOS/sdks"
+          ln -s "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VER}.sdk"
+          sed -i '' "s/^TARGET :=.*$/TARGET := iphone:clang:${SDK_VER}:15.0/" Makefile
+          test "$(sed -n 's/^Version: //p' control)" = "7.4.2.1"
+      - name: Download and validate original from private Drive
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/nfb-venv/bin/python" "$RUNNER_TEMP/nfb_7421_drive.py" download "$GITHUB_WORKSPACE/nfb/packages/com.atebits.Tweetie2.ipa"
+      - name: Build and inject diagnostic IPA
+        working-directory: nfb
+        run: |
+          set -euo pipefail
+          ./build.sh --sideloaded >"$RUNNER_TEMP/nfb-build.log" 2>&1 || { echo "::error::Diagnostic IPA build failed; private build output withheld."; exit 1; }
+          test -s packages/NeoFreeBird-sideloaded.ipa
+          echo "Diagnostic IPA assembled."
+      - name: Validate and upload directly to private Drive
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+        run: |
+          "$RUNNER_TEMP/nfb-venv/bin/python" "$RUNNER_TEMP/nfb_7421_drive.py" upload "$GITHUB_WORKSPACE/nfb/packages/NeoFreeBird-sideloaded.ipa"
+      - name: Clean private files
+        if: always()
+        run: |
+          rm -f nfb/packages/com.atebits.Tweetie2.ipa nfb/packages/NeoFreeBird-sideloaded.ipa
+          rm -f "$RUNNER_TEMP/nfb-build.log" "$RUNNER_TEMP/nfb_7421_drive.py"
+          rm -rf "$RUNNER_TEMP/nfb-venv"
