@@ -11,6 +11,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Dispatch validation
+      - name: Dispatch approved application
         run: |
-          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=validate -f package_folder=job-95a2c78bf563 -f package_sha256=95a2c78bf563a7d03eb615b99581b23c3a495bc09d5293099727ce5cad841433 -f manifest_sha256=11a04237f6a2a29088111f926c46df64b5dfee65332dc201105973d387f4ae86 >/dev/null
+          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=apply -f package_folder=job-95a2c78bf563 -f package_sha256=95a2c78bf563a7d03eb615b99581b23c3a495bc09d5293099727ce5cad841433 -f manifest_sha256=11a04237f6a2a29088111f926c46df64b5dfee65332dc201105973d387f4ae86 >/dev/null
