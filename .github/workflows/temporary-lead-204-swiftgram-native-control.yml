@@ -1,0 +1,98 @@
+name: Temporary Swiftgram 13.5 Lead 2.0.4 PT-BR native control IPA
+on:
+  push:
+    branches: [temporary/lead-204-swiftgram-native-control]
+    paths: ['.github/workflows/temporary-lead-204-swiftgram-native-control.yml']
+permissions:
+  contents: read
+concurrency:
+  group: lead-204-swiftgram-native-control-one-time
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/temporary/lead-204-swiftgram-native-control'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact original Lead PT-BR
+        uses: actions/checkout@v4
+        with:
+          repository: Lucas25Pedrosa/lead
+          ref: becba0b83053bbf385a19b3dea14328a280defbd
+          path: lead
+          submodules: recursive
+          persist-credentials: false
+      - name: Fetch private one-time transfer helper
+        env:
+          CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/filehub-auth.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cat > "$tmp/askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "$CORE_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$tmp/askpass"
+          export GIT_ASKPASS="$tmp/askpass" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git -c credential.helper= clone --quiet --depth 1 --single-branch --branch temporary/lead-204-swiftgram-native-control --no-tags --no-recurse-submodules https://github.com/Lucas25Pedrosa/FileHub-Core.git "$tmp/core" >"$tmp/clone.log" 2>&1 || { echo "::error::Private helper checkout failed"; exit 1; }
+          test "$(git -C "$tmp/core" rev-parse HEAD)" = "7af808f23747be54112500b43fe606891758c8f3"
+          cp "$tmp/core/temporary/lead_204_screenshot_drive.py" "$RUNNER_TEMP/lead_204_screenshot_drive.py"
+      - name: Set up Theos
+        uses: waruhachi/theos-action@v2.4.6
+        with:
+          theos-src: waruhachi/theos
+          theos-branch: main
+          sdks-src: waruhachi/sdks
+          sdks-branch: main
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          if ! command -v dpkg-deb >/dev/null; then brew install dpkg; fi
+          python3 -m venv "$RUNNER_TEMP/lead-venv"
+          "$RUNNER_TEMP/lead-venv/bin/pip" install requests
+          echo "$RUNNER_TEMP/lead-venv/bin" >> "$GITHUB_PATH"
+      - name: Validate and build exact Lead source
+        working-directory: lead
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = becba0b83053bbf385a19b3dea14328a280defbd
+          python3 tools/validate_ptbr.py
+          make clean package FINALPACKAGE=1
+          test -s packages/Lead.dylib
+          test -d Lead.bundle
+          shasum -a 256 packages/Lead.dylib
+      - name: Download and verify private input
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/lead-venv/bin/python" "$RUNNER_TEMP/lead_204_screenshot_drive.py" download "$RUNNER_TEMP/swiftgram-base.ipa"
+      - name: Inject Lead using official native injector
+        working-directory: lead
+        run: |
+          set -euo pipefail
+          test -s tools/inject_ipa.py
+          python3 tools/inject_ipa.py "$RUNNER_TEMP/swiftgram-base.ipa" -o "$RUNNER_TEMP/swiftgram-lead.ipa" --dylib packages/Lead.dylib
+          test -s "$RUNNER_TEMP/swiftgram-lead.ipa"
+          shasum -a 256 "$RUNNER_TEMP/swiftgram-lead.ipa"
+      - name: Validate and upload IPA privately
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: ${{ secrets.TELEGRAM_OWNER_ID }}
+        run: |
+          "$RUNNER_TEMP/lead-venv/bin/python" "$RUNNER_TEMP/lead_204_screenshot_drive.py" upload "$RUNNER_TEMP/swiftgram-lead.ipa"
+      - name: Clean private files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/swiftgram-base.ipa" "$RUNNER_TEMP/swiftgram-lead.ipa" "$RUNNER_TEMP/lead_204_screenshot_drive.py"
+          rm -rf "$RUNNER_TEMP/lead-venv"
