@@ -1,0 +1,25 @@
+name: Temporary Core sync validation trigger
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/trigger-core-sync.yml'
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Lucas25Pedrosa/FileHub
+    steps:
+      - name: Dispatch validation
+        shell: bash
+        run: |
+          gh workflow run core-sync.yml --ref main \
+            -f mode=validate \
+            -f package_folder=job-96de79aef9cfd493 \
+            -f package_sha256=96de79aef9cfd4936232c45250573f57446c09c16cfcf0fcd017551eedb6ffe7 \
+            -f manifest_sha256=17bebf9072a94324502448199087c46efe39248b8a0d269d5b25f840f81738b5
