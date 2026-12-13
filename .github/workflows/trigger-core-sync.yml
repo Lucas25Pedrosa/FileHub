@@ -1,0 +1,25 @@
+name: Temporary Core sync apply trigger
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/trigger-core-sync.yml'
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Lucas25Pedrosa/FileHub
+    steps:
+      - name: Dispatch approved package
+        shell: bash
+        run: |
+          gh workflow run core-sync.yml --ref main \
+            -f mode=apply \
+            -f package_folder=job-61402a8436022986 \
+            -f package_sha256=61402a84360229869cf8e3393ef9fe8008cbe777329750b62a3018c408057c94 \
+            -f manifest_sha256=69db0a7aeeb8895f138a7043af628ee40744e64c139ee7c84ccaa4e0167b20f9
