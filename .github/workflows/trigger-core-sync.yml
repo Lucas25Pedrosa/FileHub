@@ -1,4 +1,4 @@
-name: Temporary Core Sync trigger (validate)
+name: Temporary Core Sync trigger (apply)
 on:
   push:
     branches: [main]
@@ -11,9 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Dispatch validation
+      - name: Dispatch approved update
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh workflow run core-sync.yml --ref main -f mode=validate -f package_folder=job-58c703b7e3214170 -f package_sha256=58c703b7e3214170f2c475d1a4cd9a4b27838f037faa3a4a3de43967208dc0e9 -f manifest_sha256=74696ad58239ce89ce3d3d8c3628c0b3e595bbfc8e2448c8447db1c196554ff6 >/dev/null
+          gh workflow run core-sync.yml --ref main -f mode=apply -f package_folder=job-58c703b7e3214170 -f package_sha256=58c703b7e3214170f2c475d1a4cd9a4b27838f037faa3a4a3de43967208dc0e9 -f manifest_sha256=74696ad58239ce89ce3d3d8c3628c0b3e595bbfc8e2448c8447db1c196554ff6 >/dev/null
