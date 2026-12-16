@@ -1,0 +1,43 @@
+name: Temporary NFB 006e03f sync trigger
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trigger-core-sync.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  sync:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Lucas25Pedrosa/FileHub
+      PACKAGE_FOLDER: nfb-006e03f-a4ce367
+      PACKAGE_SHA256: 09ae4681084b62b2a14e8e5e5ca92a2a6dc5df30c059c96a630f37846aecb874
+      MANIFEST_SHA256: 16100614265346522d8b54a75fd8404ee83811fb10d47cc1dd7e9e1044be1d6c
+    steps:
+      - name: Validate then apply approved package
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in validate apply; do
+            before="$(gh run list --workflow core-sync.yml --event workflow_dispatch --branch main --limit 30 --json databaseId --jq '.[].databaseId')"
+            gh workflow run core-sync.yml --ref main -f mode="$mode" -f package_folder="$PACKAGE_FOLDER" -f package_sha256="$PACKAGE_SHA256" -f manifest_sha256="$MANIFEST_SHA256"
+            run=""
+            for attempt in $(seq 1 30); do
+              candidates="$(gh run list --workflow core-sync.yml --event workflow_dispatch --branch main --commit "$GITHUB_SHA" --limit 30 --json databaseId --jq '.[].databaseId')"
+              new="$(comm -23 <(printf '%s\n' "$candidates" | sed '/^$/d' | sort) <(printf '%s\n' "$before" | sed '/^$/d' | sort))"
+              if [[ -n "$new" ]]; then
+                test "$(printf '%s\n' "$new" | wc -l)" -eq 1
+                run="$new"
+                break
+              fi
+              sleep 3
+            done
+            test -n "$run"
+            echo "$mode run: $run"
+            gh run watch "$run" --exit-status --interval 5
+            gh run view "$run" --log
+          done
