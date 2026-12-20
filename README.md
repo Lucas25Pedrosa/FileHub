@@ -31,6 +31,20 @@ GitHub Actions secrets: CORE_TOKEN (Contents read for private Core only), FILEHU
 Successful Drive uploads include the destination path and link. Operation history is retained for up to seven days, IPA registry entries for 30 days, confirmation requests for ten minutes. Older pre-upgrade jobs may expire sooner. Run one transfer at a time: GitHub concurrency can replace an existing pending run when another is queued.
 
 ## Maintenance
-The sole workflow is transfer.yml; manual input self-test runs offline checks without fetching user files. Telegram custom emoji use plain-text fallbacks. No private content is intentionally written to Actions logs or artifacts.
+Use [transfer.yml](.github/workflows/transfer.yml) with `job_id=self-test` for offline checks without fetching user files. For a live transfer, use the opaque job ID issued by the [Worker](cloudflare/worker.js).
+
+[core-sync.yml](.github/workflows/core-sync.yml) handles package synchronization separately. Its modes have different effects.
+
+| Mode | Effect |
+| --- | --- |
+| `probe` | Tests dispatch without contacting Drive or the destination repository. |
+| `validate` (default) | Checks the manifest, archive, hashes and destination paths without changing the destination branch. |
+| `apply` | Writes approved changes and checks the resulting branch. If the files already match, no commit is needed. |
+
+Review the validation result for the same package before approving a write.
+
+### Operational notes
+
+Telegram custom emoji use plain-text fallbacks. No private content is intentionally written to Actions logs or artifacts.
 
 KV is eventually consistent, not a transactional lock. Confirmation/retry deduplication is best-effort; avoid rapid repeated commands. A failed callback or interrupted runner may leave an operation without a final status. Check the run and destination before resubmitting. Rotate expiring credentials and verify permissions. Deployments are manual; new commands require real-use validation.
