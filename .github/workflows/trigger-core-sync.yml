@@ -7,7 +7,7 @@ permissions:
   actions: write
 jobs:
   dispatch:
-    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.event.head_commit.message == 'ci: temporarily dispatch Core package validation 3a29f2bbf63c4e4aa4dbaa633d8622b9'
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.event.head_commit.message == 'Temporarily dispatch Core package validation 3a29f2bbf63c4e4aa4dbaa633d8622b9'
     runs-on: ubuntu-latest
     timeout-minutes: 29
     steps:
