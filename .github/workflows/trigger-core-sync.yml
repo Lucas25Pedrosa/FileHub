@@ -21,7 +21,7 @@ jobs:
           CORE_SYNC_PACKAGE_FOLDER: "job-20261221-b769adfd4469"
           CORE_SYNC_PACKAGE_HASH: "b769adfd446969e756b0036be7f5fde1e612e684508c9cac1a99a0f1efddd85f"
           CORE_SYNC_MANIFEST_HASH: "5e63d6560d638862c49b97f779a496c79e2fc9d47e8db3742f7af76d600d92e3"
-          CORE_SYNC_MODE: "validate"
+          CORE_SYNC_MODE: "apply"
         shell: bash
         run: |
           gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main \
