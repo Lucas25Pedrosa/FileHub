@@ -1,0 +1,31 @@
+name: Temporary Core sync dispatch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trigger-core-sync.yml
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    if: github.repository == 'Lucas25Pedrosa/FileHub' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch Core sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_SYNC_PACKAGE_FOLDER: "job-20261221-b769adfd4469"
+          CORE_SYNC_PACKAGE_HASH: "b769adfd446969e756b0036be7f5fde1e612e684508c9cac1a99a0f1efddd85f"
+          CORE_SYNC_MANIFEST_HASH: "5e63d6560d638862c49b97f779a496c79e2fc9d47e8db3742f7af76d600d92e3"
+          CORE_SYNC_MODE: "validate"
+        shell: bash
+        run: |
+          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f package_folder="$CORE_SYNC_PACKAGE_FOLDER" \
+            -f package_sha256="$CORE_SYNC_PACKAGE_HASH" \
+            -f manifest_sha256="$CORE_SYNC_MANIFEST_HASH" \
+            -f mode="$CORE_SYNC_MODE"
