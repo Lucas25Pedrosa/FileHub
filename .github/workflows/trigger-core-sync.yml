@@ -1,4 +1,4 @@
-name: Dispatch bridge dependency correction validation
+name: Dispatch approved bridge dependency correction
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
   dispatch:
     if: >-
       github.repository == 'Lucas25Pedrosa/FileHub' &&
-      github.event.head_commit.message == 'FileHub validate bridge dependency correction'
+      github.event.head_commit.message == 'FileHub apply bridge dependency correction'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -27,7 +27,7 @@ jobs:
           response="$(mktemp)"
           trap 'rm -f "$response"' EXIT
           if gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main \
-            -f mode=validate -f package_folder="$PACKAGE_FOLDER" \
+            -f mode=apply -f package_folder="$PACKAGE_FOLDER" \
             -f package_sha256="$PACKAGE_SHA256" -f manifest_sha256="$MANIFEST_SHA256" \
             >"$response" 2>&1; then
             printf 'Core sync dispatch accepted.\n'
