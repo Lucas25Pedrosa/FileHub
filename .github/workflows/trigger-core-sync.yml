@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   dispatch:
-    if: github.repository == 'Lucas25Pedrosa/FileHub' && github.event.head_commit.message == 'FileHub: dispatch private package validation'
+    if: >-
+      github.repository == 'Lucas25Pedrosa/FileHub' &&
+      github.event.head_commit.message == 'FileHub validate private package'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
