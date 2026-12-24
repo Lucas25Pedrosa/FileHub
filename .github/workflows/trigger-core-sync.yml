@@ -1,0 +1,20 @@
+name: Temporary core sync dispatch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trigger-core-sync.yml']
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    if: github.actor == github.repository_owner && github.event.head_commit.message == 'Dispatch approved core sync validate 3ae2a0bf'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch core sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOLDER: '3ae2a0bff308424f80dddcd055392421'
+          PH: 'e0c00fd5c220d09c75d1631fc1ee23de37cb6ed1341e0111ecca06e23a25f4c5'
+          MH: 'f132490b748b7a2b181f2a89cade7fcb3bdbd59327e2865f6bf72b72ef00b323'
+        run: |
+          gh workflow run core-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=validate -f package_folder="$FOLDER" -f package_sha256="$PH" -f manifest_sha256="$MH" >/dev/null
